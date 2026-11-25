@@ -92,7 +92,7 @@ var quotaUpDesc = prometheus.NewDesc(prometheus.BuildFQName(Namespace, Subsystem
 // QuotasCollector reports DbQuotaDriver accounting, never rebuilt object counts.
 // All required reads and validation finish before quota values are emitted.
 type QuotasCollector struct {
-	quotas          *cinderdb.QuotaRepository
+	quotas          *cinderdb.Queries
 	logger          *slog.Logger
 	projectResolver *project.Resolver
 	defaults        *QuotaDefaults
@@ -116,7 +116,7 @@ func NewQuotasCollector(db *sql.DB, logger *slog.Logger, resolver *project.Resol
 	for r, v := range opts.Defaults.Limits {
 		defaults.Limits[r] = v
 	}
-	return &QuotasCollector{quotas: cinderdb.NewQuotaRepository(db), logger: logger.With("service", "cinder", "collector", "quotas"), projectResolver: resolver, defaults: defaults, queryTimeout: opts.QueryTimeout}
+	return &QuotasCollector{quotas: cinderdb.New(db), logger: logger.With("service", "cinder", "collector", "quotas"), projectResolver: resolver, defaults: defaults, queryTimeout: opts.QueryTimeout}
 }
 
 func (c *QuotasCollector) Describe(ch chan<- *prometheus.Desc) {
@@ -141,7 +141,7 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.queryTimeout)
 	defer cancel()
-	limits, err := c.quotas.GetProjectLimits(ctx)
+	limits, err := c.quotas.QuotaGetAllByProject(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			err = errors.Join(err, ctx.Err())
@@ -149,7 +149,7 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		c.fail(ch, "query limits", err)
 		return
 	}
-	usage, err := c.quotas.GetProjectUsage(ctx)
+	usage, err := c.quotas.QuotaUsageGetAllByProject(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			err = errors.Join(err, ctx.Err())
@@ -157,9 +157,9 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		c.fail(ch, "query usage", err)
 		return
 	}
-	var defaults []cinderdb.QuotaGetDefaultClassLimitsRow
+	var defaults []cinderdb.QuotaClassGetDefaultsRow
 	if c.defaults.UseDefaultQuotaClass {
-		defaults, err = c.quotas.GetDefaultLimits(ctx)
+		defaults, err = c.quotas.QuotaClassGetDefaults(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				err = errors.Join(err, ctx.Err())
@@ -168,7 +168,7 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 			return
 		}
 	}
-	types, err := c.quotas.GetVolumeTypes(ctx)
+	types, err := c.quotas.VolumeTypeGetAllCurrent(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			err = errors.Join(err, ctx.Err())

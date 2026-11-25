@@ -19,7 +19,7 @@ import (
 	keystonedb "github.com/vexxhost/openstackdb/keystone/db"
 )
 
-var quotaQueries = []string{cinderdb.QuotaGetActiveLimits, cinderdb.QuotaGetActiveUsage, cinderdb.QuotaGetDefaultClassLimits, cinderdb.VolumeTypeGetAllCurrent}
+var quotaQueries = []string{cinderdb.QuotaGetAllByProject, cinderdb.QuotaUsageGetAllByProject, cinderdb.QuotaClassGetDefaults, cinderdb.VolumeTypeGetAllCurrent}
 
 func quotaRows() []*sqlmock.Rows {
 	return []*sqlmock.Rows{
