@@ -13,7 +13,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/testcontainers/testcontainers-go/modules/mariadb v0.45.0
-	github.com/vexxhost/openstackdb v0.2.1
+	github.com/vexxhost/openstackdb v0.3.0
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
 )
 

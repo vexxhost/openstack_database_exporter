@@ -30,3 +30,10 @@ go build ./cmd/openstack-database-exporter
 
 Integration tests load embedded fixtures from the pinned openstackdb module.
 Database URLs and exporter configuration remain the same.
+
+## Designate
+
+Set `DESIGNATE_DATABASE_URL` to enable the five Designate metrics. Set
+`DESIGNATE_DISABLE_RECORDSETS_STATUS=true` or pass
+`--designate.disable-recordsets-status` to skip the per-recordset status metric
+and its SQL query while retaining the other four metrics.
