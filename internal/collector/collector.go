@@ -19,8 +19,8 @@ import (
 	"github.com/vexxhost/openstack_database_exporter/internal/collector/octavia"
 	"github.com/vexxhost/openstack_database_exporter/internal/collector/placement"
 	"github.com/vexxhost/openstack_database_exporter/internal/collector/project"
-	"github.com/vexxhost/openstack_database_exporter/internal/db"
-	keystonedb "github.com/vexxhost/openstack_database_exporter/internal/db/keystone"
+	db "github.com/vexxhost/openstackdb"
+	keystonedb "github.com/vexxhost/openstackdb/keystone/db"
 )
 
 const (
@@ -42,6 +42,8 @@ type Config struct {
 	NovaDatabaseURL      string
 	NovaAPIDatabaseURL   string
 	ProjectCacheTTL      time.Duration
+
+	DesignateDisableRecordsetsStatus bool
 }
 
 func NewRegistry(cfg Config, logger *slog.Logger) *prometheus.Registry {
@@ -62,7 +64,7 @@ func NewRegistry(cfg Config, logger *slog.Logger) *prometheus.Registry {
 	projectResolver := project.NewResolver(logger, keystoneQueries, cfg.ProjectCacheTTL)
 
 	cinder.RegisterCollectors(reg, cfg.CinderDatabaseURL, projectResolver, logger)
-	designate.RegisterCollectors(reg, cfg.DesignateDatabaseURL, logger)
+	designate.RegisterCollectors(reg, cfg.DesignateDatabaseURL, cfg.DesignateDisableRecordsetsStatus, logger)
 	glance.RegisterCollectors(reg, cfg.GlanceDatabaseURL, logger)
 	heat.RegisterCollectors(reg, cfg.HeatDatabaseURL, logger)
 	ironic.RegisterCollectors(reg, cfg.IronicDatabaseURL, logger)

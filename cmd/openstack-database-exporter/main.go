@@ -31,6 +31,10 @@ var (
 		"designate.database-url",
 		"Designate database connection URL (oslo.db format)",
 	).Envar("DESIGNATE_DATABASE_URL").String()
+	designateDisableRecordsetsStatus = kingpin.Flag(
+		"designate.disable-recordsets-status",
+		"Disable per-recordset Designate status metrics and their database query.",
+	).Envar("DESIGNATE_DISABLE_RECORDSETS_STATUS").Bool()
 	glanceDatabaseURL = kingpin.Flag(
 		"glance.database-url",
 		"Glance database connection URL (oslo.db format)",
@@ -109,6 +113,8 @@ func main() {
 		NovaDatabaseURL:      *novaDatabaseURL,
 		NovaAPIDatabaseURL:   *novaAPIDatabaseURL,
 		ProjectCacheTTL:      *projectCacheTTL,
+
+		DesignateDisableRecordsetsStatus: *designateDisableRecordsetsStatus,
 	}, logger)
 
 	http.Handle(*metricsPath, promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
