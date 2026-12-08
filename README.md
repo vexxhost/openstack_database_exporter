@@ -112,10 +112,9 @@ migrations are added.
 
 Measure query plans and latency on a representative snapshot before rollout.
 
-These metrics require the public [openstackdb Octavia quota APIs](https://github.com/samaritanark/openstackdb/pull/2).
-That contribution is awaiting acceptance upstream; the tracked v0.2.1 dependency
-does not contain these APIs. Builds and tests currently require a temporary Go
-workspace selecting that public library source alongside this exporter.
+These metrics use the Octavia quota queries from
+[vexxhost/openstackdb#11](https://github.com/vexxhost/openstackdb/pull/11),
+released in openstackdb v0.4.0, which this module requires.
 
 ## Designate
 
