@@ -24,7 +24,7 @@ import (
 	itest "github.com/vexxhost/openstack_database_exporter/internal/testutil"
 )
 
-// TestIntegration_E2E_FullExporter starts MySQL containers for all 11 services,
+// TestIntegration_E2E_FullExporter starts MySQL containers for configured services,
 // seeds them with representative data, wires up the full exporter registry,
 // serves /metrics via an httptest server, and validates the Prometheus
 // exposition output.
@@ -38,6 +38,7 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 		sqlDir+"/cinder/schema.sql",
 		sqlDir+"/cinder/indexes.sql",
 	)
+	designateRes := itest.NewMySQLContainerWithURL(t, "designate", sqlDir+"/designate/schema.sql")
 	glanceRes := itest.NewMySQLContainerWithURL(t, "glance", sqlDir+"/glance/schema.sql")
 	keystoneRes := itest.NewMySQLContainerWithURL(t, "keystone", sqlDir+"/keystone/schema.sql")
 	magnumRes := itest.NewMySQLContainerWithURL(t, "magnum", sqlDir+"/magnum/schema.sql")
@@ -58,7 +59,7 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 	)
 	heatRes := itest.NewMySQLContainerWithURL(t, "heat", sqlDir+"/heat/schema.sql")
 
-	t.Log("All 11 MariaDB containers are up")
+	t.Log("All MariaDB containers are up")
 
 	// ── 2. Seed data ─────────────────────────────────────────────────────────
 
@@ -308,13 +309,21 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 		 (3, 'proj-001', 'user-001', 'ram', 6144, 0)`,
 	)
 
-	t.Log("All 11 services seeded")
+	// Designate: one zone with a pending recordset.
+	itest.SeedSQL(t, designateRes.DB,
+		`INSERT INTO zones (id, name, tenant_id, status, type) VALUES ('a86dba5800434cc6a1bb69d5e86f3ca3', 'example.org.', 'proj-001', 'ACTIVE', 'PRIMARY')`,
+		`INSERT INTO recordsets (id, zone_id, name, type) VALUES ('f7b10e9b0cae4a91b162562bc6096648', 'a86dba5800434cc6a1bb69d5e86f3ca3', 'example.org.', 'A')`,
+		`INSERT INTO records (id, recordset_id, status) VALUES ('0d6ed29ef23e4c30bd85531ef3db0574', 'f7b10e9b0cae4a91b162562bc6096648', 'PENDING')`,
+	)
+
+	t.Log("All services seeded")
 
 	// ── 3. Wire up the full exporter ─────────────────────────────────────────
 	logger := promslog.New(&promslog.Config{})
 
 	cfg := collector.Config{
 		CinderDatabaseURL:    cinderRes.URL,
+		DesignateDatabaseURL: designateRes.URL,
 		GlanceDatabaseURL:    glanceRes.URL,
 		KeystoneDatabaseURL:  keystoneRes.URL,
 		MagnumDatabaseURL:    magnumRes.URL,
@@ -364,6 +373,7 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 	// Every service must emit its _up metric = 1
 	upMetrics := []string{
 		"openstack_cinder_up",
+		"openstack_designate_up",
 		"openstack_glance_up",
 		"openstack_identity_up",
 		"openstack_container_infra_up",
@@ -387,6 +397,12 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 	assertMetricExists(t, families, "openstack_cinder_volume_status_counter")
 	assertMetricExists(t, families, "openstack_cinder_limits_volume_max_gb")
 	assertMetricExists(t, families, "openstack_cinder_limits_volume_used_gb")
+
+	// Designate
+	assertGaugeValue(t, families, "openstack_designate_zones", 1)
+	assertGaugeValue(t, families, "openstack_designate_zone_status", 1)
+	assertGaugeValue(t, families, "openstack_designate_recordsets", 1)
+	assertGaugeValue(t, families, "openstack_designate_recordsets_status", 0)
 
 	// Glance
 	assertGaugeValue(t, families, "openstack_glance_images", 2)
@@ -545,6 +561,39 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 	if elapsed > 10*time.Second {
 		t.Errorf("scrape took %v, expected < 10s", elapsed)
 	}
+
+	t.Run("Designate recordset status disabled", func(t *testing.T) {
+		designateReg := collector.NewRegistry(collector.Config{
+			DesignateDatabaseURL:             designateRes.URL,
+			DesignateDisableRecordsetsStatus: true,
+		}, logger)
+		designateServer := httptest.NewServer(promhttp.HandlerFor(designateReg, promhttp.HandlerOpts{}))
+		defer designateServer.Close()
+
+		families := scrapeAndParse(t, designateServer.URL)
+		assertGaugeValue(t, families, "openstack_designate_up", 1)
+		assertGaugeValue(t, families, "openstack_designate_zones", 1)
+		assertGaugeValue(t, families, "openstack_designate_zone_status", 1)
+		assertGaugeValue(t, families, "openstack_designate_recordsets", 1)
+		if _, present := families["openstack_designate_recordsets_status"]; present {
+			t.Error("recordset status metric present with status collection disabled")
+		}
+	})
+
+	t.Run("Designate database outage", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := designateRes.Terminate(ctx); err != nil {
+			t.Fatalf("failed to terminate Designate database: %v", err)
+		}
+
+		families := scrapeAndParse(t, ts.URL)
+		assertGaugeValue(t, families, "openstack_designate_up", 0)
+		assertGaugeValue(t, families, "openstack_glance_up", 1)
+		if _, present := families["openstack_designate_zones"]; present {
+			t.Error("Designate zone metrics present after database outage")
+		}
+	})
 }
 
 // TestIntegration_E2E_PartialConfig tests that the exporter works when only
