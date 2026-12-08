@@ -216,13 +216,10 @@ GiB by `2^30`, including negative usage, reservations and inventory values;
 only an unlimited quota **limit** of `-1` stays unscaled. No legacy alias is
 exported.
 
-This contribution also requires compatible public
-[openstackdb Manila APIs](https://github.com/samaritanark/openstackdb/pull/3),
-including the raw project/share-type quota queries and `ShareGetInventory`,
-alongside the inherited Octavia APIs. The tracked v0.2.1 module lacks them.
-A temporary external Go workspace is needed for pre-merge validation; verify
-API compatibility of the selected library revisions before building. Library
-acceptance and dependency reconciliation remain prerequisites for ordinary CI.
+This contribution uses the raw project/share-type quota queries and
+`ShareGetInventory` from
+[vexxhost/openstackdb#12](https://github.com/vexxhost/openstackdb/pull/12),
+released in openstackdb v0.4.0 alongside the inherited Octavia queries.
 
 ## Designate
 
