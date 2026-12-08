@@ -7,6 +7,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/vexxhost/openstack_database_exporter/internal/collector/cinder"
+	"github.com/vexxhost/openstack_database_exporter/internal/collector/designate"
 	"github.com/vexxhost/openstack_database_exporter/internal/collector/glance"
 	"github.com/vexxhost/openstack_database_exporter/internal/collector/heat"
 	"github.com/vexxhost/openstack_database_exporter/internal/collector/ironic"
@@ -30,6 +31,7 @@ type Config struct {
 	CinderDatabaseURL       string
 	CinderQuotaDefaults     *cinder.QuotaDefaults
 	CinderQuotaQueryTimeout time.Duration
+	DesignateDatabaseURL    string
 	GlanceDatabaseURL       string
 	HeatDatabaseURL         string
 	IronicDatabaseURL       string
@@ -45,6 +47,8 @@ type Config struct {
 	NovaDatabaseURL          string
 	NovaAPIDatabaseURL       string
 	ProjectCacheTTL          time.Duration
+
+	DesignateDisableRecordsetsStatus bool
 }
 
 func NewRegistry(cfg Config, logger *slog.Logger) *prometheus.Registry {
@@ -65,6 +69,7 @@ func NewRegistry(cfg Config, logger *slog.Logger) *prometheus.Registry {
 	projectResolver := project.NewResolver(logger, keystoneQueries, cfg.ProjectCacheTTL)
 
 	cinder.RegisterCollectors(reg, cfg.CinderDatabaseURL, projectResolver, logger, cinder.QuotaOptions{Defaults: cfg.CinderQuotaDefaults, QueryTimeout: cfg.CinderQuotaQueryTimeout})
+	designate.RegisterCollectors(reg, cfg.DesignateDatabaseURL, cfg.DesignateDisableRecordsetsStatus, logger)
 	glance.RegisterCollectors(reg, cfg.GlanceDatabaseURL, logger)
 	heat.RegisterCollectors(reg, cfg.HeatDatabaseURL, logger)
 	ironic.RegisterCollectors(reg, cfg.IronicDatabaseURL, logger)
