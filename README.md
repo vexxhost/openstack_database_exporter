@@ -116,3 +116,10 @@ These metrics require the public [openstackdb Octavia quota APIs](https://github
 That contribution is awaiting acceptance upstream; the tracked v0.2.1 dependency
 does not contain these APIs. Builds and tests currently require a temporary Go
 workspace selecting that public library source alongside this exporter.
+
+## Designate
+
+Set `DESIGNATE_DATABASE_URL` to enable the five Designate metrics. Set
+`DESIGNATE_DISABLE_RECORDSETS_STATUS=true` or pass
+`--designate.disable-recordsets-status` to skip the per-recordset status metric
+and its SQL query while retaining the other four metrics.
