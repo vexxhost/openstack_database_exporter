@@ -5,18 +5,19 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-sql-driver/mysql"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/require"
 	"github.com/vexxhost/openstack_database_exporter/internal/collector/project"
@@ -30,6 +31,36 @@ var usageColumns = []string{"project_id", "resource", "in_use"}
 
 func testDefaults() QuotaDefaults {
 	return QuotaDefaults{"loadbalancer": 10, "listener": 20, "pool": 30, "member": 40, "healthmonitor": 50, "l7policy": 60, "l7rule": 70}
+}
+
+func waitForRecount(t *testing.T, c *QuotasCollector) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return !c.running && !c.result.completed.IsZero()
+	}, 4*time.Second, time.Millisecond)
+}
+
+func gatherCold(t *testing.T, registry *prometheus.Registry, c *QuotasCollector) {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		require.NotContains(t, family.GetName(), "usage_recount")
+		if family.GetName() == "openstack_loadbalancer_quota_up" {
+			require.EqualValues(t, 0, family.Metric[0].GetGauge().GetValue())
+			continue
+		}
+		for _, m := range family.Metric {
+			for _, l := range m.Label {
+				if l.GetName() == "type" {
+					require.Equal(t, "limit", l.GetValue())
+				}
+			}
+		}
+	}
+	waitForRecount(t, c)
 }
 
 func TestQuotasCollector(t *testing.T) {
@@ -55,10 +86,13 @@ func TestQuotasCollector(t *testing.T) {
 			AddRow("p1", "partner", "", 1, "domain-1", "", 0, "").
 			AddRow("idle", "idle-partner", "", 1, "domain-2", "", 0, ""))
 	resolver := project.NewResolver(logger, keystonedb.New(metaDB), time.Hour)
-	mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillReturnRows(
-		sqlmock.NewRows(limitColumns).
-			AddRow("p1", 11, 0, 20, -1, nil, 33, 44, 999, 999, 999, 999, 999, 999, 999).
-			AddRow("empty-limits", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil))
+	expectLimits := func() {
+		mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillReturnRows(
+			sqlmock.NewRows(limitColumns).
+				AddRow("p1", 11, 0, 20, -1, nil, 33, 44, 999, 0, nil, 999, 999, 999, 999).
+				AddRow("empty-limits", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil))
+	}
+	expectLimits()
 	usage := sqlmock.NewRows(usageColumns).
 		AddRow("p1", "load_balancer", 1).
 		AddRow("p1", "listener", 2).
@@ -67,7 +101,9 @@ func TestQuotasCollector(t *testing.T) {
 		AddRow("p1", "health_monitor", 5).
 		AddRow("p1", "l7policy", 6).
 		AddRow("p1", "l7rule", 7).
-		AddRow("usage-only", "member", 8)
+		AddRow("usage-only", "member", 8).
+		AddRow(nil, "pool", 1).
+		AddRow("", "pool", 2)
 	mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaUsageGetAll)).WillReturnRows(usage)
 	defaults := testDefaults()
 	collector := NewQuotasCollector(db, logger, resolver, defaults)
@@ -75,9 +111,11 @@ func TestQuotasCollector(t *testing.T) {
 	defaults["member"] = 999
 	registry := prometheus.NewPedanticRegistry()
 	registry.MustRegister(collector)
+	gatherCold(t, registry, collector)
+	expectLimits()
 	families, err := registry.Gather()
 	require.NoError(t, err)
-	require.Len(t, families, 8)
+	require.Len(t, families, 10)
 	var exposition bytes.Buffer
 	for _, family := range families {
 		_, err := expfmt.MetricFamilyToText(&exposition, family)
@@ -89,6 +127,9 @@ func TestQuotasCollector(t *testing.T) {
 	limits := map[string]float64{"loadbalancer": 20, "listener": 0, "pool": 30, "member": -1, "healthmonitor": 11, "l7policy": 33, "l7rule": 44}
 	used := map[string]float64{"loadbalancer": 1, "listener": 2, "pool": 3, "member": 4, "healthmonitor": 5, "l7policy": 6, "l7rule": 7}
 	for _, family := range families {
+		if strings.Contains(family.GetName(), "usage_recount") {
+			continue
+		}
 		if family.GetName() == "openstack_loadbalancer_quota_up" {
 			require.Equal(t, float64(1), family.Metric[0].GetGauge().GetValue())
 			continue
@@ -141,7 +182,7 @@ func TestQuotasCollector(t *testing.T) {
 }
 
 func TestQuotasCollectorFailures(t *testing.T) {
-	for _, scenario := range []string{"limits query", "usage query", "invalid defaults", "limits timeout", "usage timeout", "limits scan", "usage scan", "usage iteration", "shared deadline"} {
+	for _, scenario := range []string{"limits query", "usage query", "invalid defaults", "limits timeout", "usage timeout", "limits scan", "usage scan", "usage iteration", "independent deadlines"} {
 		t.Run(scenario, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
@@ -192,9 +233,9 @@ func TestQuotasCollectorFailures(t *testing.T) {
 					rows.AddRow("p1", "member", 1).RowError(0, injectedError)
 				}
 				mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaUsageGetAll)).WillReturnRows(rows)
-			case "shared deadline":
+			case "independent deadlines":
 				operation = "query usage"
-				// Each read fits the budget alone; together they must exhaust it in usage.
+				// Each read fits the budget alone; their combined delay exceeds one budget.
 				mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillDelayFor(600 * time.Millisecond).WillReturnRows(sqlmock.NewRows(limitColumns))
 				mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaUsageGetAll)).WillDelayFor(600 * time.Millisecond).WillReturnRows(sqlmock.NewRows(usageColumns))
 			case "invalid defaults":
@@ -202,7 +243,8 @@ func TestQuotasCollectorFailures(t *testing.T) {
 				defaults = QuotaDefaults{}
 			}
 			registry := prometheus.NewPedanticRegistry()
-			registry.MustRegister(NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), defaults, timeout))
+			collector := NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), defaults, timeout)
+			registry.MustRegister(collector)
 			mock.ExpectQuery(regexp.QuoteMeta(octaviadb.LoadBalancerGetAllWithVIP)).WillReturnRows(
 				sqlmock.NewRows([]string{"id", "project_id", "name", "provisioning_status", "operating_status", "provider", "vip_address"}).
 					AddRow("lb-1", "p1", "web-lb", "ACTIVE", "ONLINE", "octavia", "203.0.113.50"))
@@ -220,7 +262,20 @@ func TestQuotasCollectorFailures(t *testing.T) {
 
 			require.Contains(t, response.Body.String(), "openstack_loadbalancer_quota_up 0\n")
 			for _, resource := range octaviaQuotaResources {
-				require.NotContains(t, response.Body.String(), "openstack_loadbalancer_quota_"+resource.metric)
+				if scenario == "usage query" {
+					require.Contains(t, response.Body.String(), "openstack_loadbalancer_quota_"+resource.metric+`{domain_id="",tenant="p1",tenant_id="p1",type="limit"} 1`)
+				} else {
+					require.NotContains(t, response.Body.String(), "openstack_loadbalancer_quota_"+resource.metric)
+				}
+			}
+			if operation == "query usage" {
+				waitForRecount(t, collector)
+			}
+			if scenario == "independent deadlines" {
+				require.Empty(t, logs.String())
+				require.NotNil(t, collector.result.usage)
+				require.NoError(t, mock.ExpectationsWereMet())
+				return
 			}
 			var failure struct {
 				Operation string `json:"operation"`
@@ -262,7 +317,8 @@ func TestQuotasCollectorMissingMetadata(t *testing.T) {
 					}
 				}()
 				meta = keystonedb.New(metaDB)
-				// Initial load and stale-cache retry both fail.
+				// Initial load and both scrape retries fail.
+				metaMock.ExpectQuery(regexp.QuoteMeta(keystonedb.ListProjects)).WillReturnError(sql.ErrConnDone)
 				metaMock.ExpectQuery(regexp.QuoteMeta(keystonedb.ListProjects)).WillReturnError(sql.ErrConnDone)
 				metaMock.ExpectQuery(regexp.QuoteMeta(keystonedb.ListProjects)).WillReturnError(sql.ErrConnDone)
 				defer func() { require.NoError(t, metaMock.ExpectationsWereMet()) }()
@@ -271,11 +327,18 @@ func TestQuotasCollectorMissingMetadata(t *testing.T) {
 			mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillReturnRows(sqlmock.NewRows(limitColumns))
 			mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaUsageGetAll)).WillReturnRows(sqlmock.NewRows(usageColumns).AddRow("orphan", "member", 2))
 			registry := prometheus.NewRegistry()
-			registry.MustRegister(NewQuotasCollector(db, logger, resolver, testDefaults()))
+			collector := NewQuotasCollector(db, logger, resolver, testDefaults())
+			registry.MustRegister(collector)
+			gatherCold(t, registry, collector)
+
+			mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillReturnRows(sqlmock.NewRows(limitColumns))
 			families, err := registry.Gather()
 			require.NoError(t, err)
-			require.Len(t, families, 8)
+			require.Len(t, families, 10)
 			for _, family := range families {
+				if strings.Contains(family.GetName(), "usage_recount") {
+					continue
+				}
 				if family.GetName() == "openstack_loadbalancer_quota_up" {
 					continue
 				}
@@ -308,10 +371,13 @@ func TestQuotasCollectorEmpty(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillReturnRows(sqlmock.NewRows(limitColumns))
 	mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaUsageGetAll)).WillReturnRows(sqlmock.NewRows(usageColumns))
 	registry := prometheus.NewRegistry()
-	registry.MustRegister(NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), testDefaults()))
+	collector := NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), testDefaults())
+	registry.MustRegister(collector)
+	gatherCold(t, registry, collector)
+	mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillReturnRows(sqlmock.NewRows(limitColumns))
 	families, err := registry.Gather()
 	require.NoError(t, err)
-	require.Len(t, families, 1)
+	require.Len(t, families, 3)
 	require.Equal(t, "openstack_loadbalancer_quota_up", families[0].GetName())
 	require.Equal(t, float64(1), families[0].Metric[0].GetGauge().GetValue())
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -348,11 +414,21 @@ func TestQuotasCollectorUnknownResourceAndTimeout(t *testing.T) {
 			}
 			registry := prometheus.NewPedanticRegistry()
 			registry.MustRegister(collector)
+			gatherCold(t, registry, collector)
+			mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillReturnRows(sqlmock.NewRows(limitColumns).AddRow("p1", 1, 1, 1, 1, 1, 1, 1, nil, nil, nil, nil, nil, nil, nil))
 			families, err := registry.Gather()
 			require.NoError(t, err)
-			require.Len(t, families, 1)
-			require.Equal(t, "openstack_loadbalancer_quota_up", families[0].GetName())
-			require.Equal(t, float64(0), families[0].Metric[0].GetGauge().GetValue())
+			require.Len(t, families, 9)
+			for _, family := range families {
+				require.Len(t, family.Metric, 1)
+				m := family.Metric[0]
+				if strings.HasSuffix(family.GetName(), "_up") {
+					require.EqualValues(t, 0, m.GetGauge().GetValue())
+					continue
+				}
+				require.EqualValues(t, 1, m.GetGauge().GetValue())
+				require.Equal(t, "limit", m.Label[3].GetValue())
+			}
 			require.Contains(t, logs.String(), "Failed to collect octavia quotas")
 			require.NotContains(t, logs.String(), "secret")
 			require.NotContains(t, logs.String(), "private-host")
@@ -382,16 +458,25 @@ func TestQuotasCollectorWithoutDefaultsFile(t *testing.T) {
 					t.Errorf("close db: %v", err)
 				}
 			}()
-			mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillReturnRows(sqlmock.NewRows(limitColumns).
-				AddRow("p1", nil, 0, nil, -1, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil))
+			expectLimits := func() {
+				mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillReturnRows(sqlmock.NewRows(limitColumns).
+					AddRow("p1", nil, 0, nil, -1, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil))
+			}
+			expectLimits()
 			mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaUsageGetAll)).WillReturnRows(sqlmock.NewRows(usageColumns).AddRow("usage-only", "member", 2))
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 			registry := prometheus.NewPedanticRegistry()
-			registry.MustRegister(NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), defaults))
+			collector := NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), defaults)
+			registry.MustRegister(collector)
+			gatherCold(t, registry, collector)
+			expectLimits()
 			families, err := registry.Gather()
 			require.NoError(t, err)
-			require.Len(t, families, 8)
+			require.Len(t, families, 10)
 			for _, family := range families {
+				if strings.Contains(family.GetName(), "usage_recount") {
+					continue
+				}
 				if family.GetName() == "openstack_loadbalancer_quota_up" {
 					require.EqualValues(t, 1, family.Metric[0].GetGauge().GetValue())
 					continue

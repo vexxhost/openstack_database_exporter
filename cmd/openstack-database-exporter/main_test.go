@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
+	"github.com/stretchr/testify/require"
 
 	"github.com/vexxhost/openstack_database_exporter/internal/collector"
 	itest "github.com/vexxhost/openstack_database_exporter/internal/testutil"
@@ -410,7 +411,25 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 	assertMetricExists(t, families, "openstack_neutron_quota_network")
 
 	// Octavia
-	assertGaugeValue(t, families, "openstack_loadbalancer_quota_up", 1)
+	var sampled map[string]*dto.MetricFamily
+	assertGaugeValue(t, families, "openstack_loadbalancer_quota_up", 0)
+	const outcome = "openstack_loadbalancer_quota_usage_recount_up"
+	const timestamp = "openstack_loadbalancer_quota_usage_recount_last_success_timestamp_seconds"
+	require.NotContains(t, families, outcome)
+	require.NotContains(t, families, timestamp)
+	pollCtx, cancelPoll := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelPoll()
+	for {
+		sampled = scrapeAndParseContext(t, pollCtx, ts.URL)
+		if sampled[outcome] != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	assertGaugeValue(t, sampled, outcome, 1)
+	require.Contains(t, sampled, timestamp)
+	require.Positive(t, sampled[timestamp].Metric[0].GetGauge().GetValue())
+	assertGaugeValue(t, sampled, "openstack_loadbalancer_quota_up", 1)
 	for _, quota := range []struct {
 		resource     string
 		usage, limit float64
@@ -419,11 +438,20 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 		{"healthmonitor", 3, 30}, {"l7policy", 6, 60}, {"l7rule", 7, 70},
 	} {
 		name := "openstack_loadbalancer_quota_" + quota.resource
-		assertQuotaValue(t, families, name, "proj-abc", "in_use", quota.usage)
 		assertQuotaValue(t, families, name, "proj-abc", "limit", quota.limit)
-		// The Keystone project is idle in Octavia and has upstream defaults.
-		assertQuotaValue(t, families, name, "proj-001", "in_use", 0)
 		assertQuotaValue(t, families, name, "proj-001", "limit", -1)
+		for _, m := range families[name].GetMetric() {
+			for _, l := range m.Label {
+				if l.GetName() == "type" {
+					require.Equal(t, "limit", l.GetValue())
+				}
+			}
+		}
+		assertQuotaValue(t, sampled, name, "proj-abc", "in_use", quota.usage)
+		assertQuotaValue(t, sampled, name, "proj-abc", "limit", quota.limit)
+		// The Keystone project is idle in Octavia and has upstream defaults.
+		assertQuotaValue(t, sampled, name, "proj-001", "in_use", 0)
+		assertQuotaValue(t, sampled, name, "proj-001", "limit", -1)
 	}
 	assertGaugeValue(t, families, "openstack_loadbalancer_total_amphorae", 1)
 	assertGaugeValue(t, families, "openstack_loadbalancer_total_loadbalancers", 1)
@@ -781,7 +809,14 @@ func TestIntegration_E2E_DBDownResilience(t *testing.T) {
 // scrapeAndParse performs a GET on the given URL and returns parsed metric families.
 func scrapeAndParse(t *testing.T, url string) map[string]*dto.MetricFamily {
 	t.Helper()
-	resp, err := http.Get(url)
+	return scrapeAndParseContext(t, context.Background(), url)
+}
+
+func scrapeAndParseContext(t *testing.T, ctx context.Context, url string) map[string]*dto.MetricFamily {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("scrape failed: %v", err)
 	}
