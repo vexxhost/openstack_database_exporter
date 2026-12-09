@@ -22,7 +22,7 @@ import (
 
 var (
 	cinderQuotaQueryTimeout = kingpin.Flag("cinder.quota-query-timeout", "Shared deadline for Cinder quota SQL reads; must be positive and shorter than the scrape timeout.").Default("5s").Envar("CINDER_QUOTA_QUERY_TIMEOUT").Duration()
-	quotaQueryTimeout       = kingpin.Flag("octavia.quota-query-timeout", "Shared deadline for Octavia quota database queries; must be positive and shorter than the scrape timeout.").Default("5s").Envar("OCTAVIA_QUOTA_QUERY_TIMEOUT").Duration()
+	quotaQueryTimeout       = kingpin.Flag("octavia.quota-query-timeout", "Positive timeout applied independently to each Octavia quota limits query and usage recount.").Default("5s").Envar("OCTAVIA_QUOTA_QUERY_TIMEOUT").Duration()
 	quotaDefaultsFile       = kingpin.Flag("quota.defaults-file", "Optional JSON file containing complete quota defaults for enabled Octavia and Cinder services; otherwise each service's upstream 2025.2 defaults are assumed.").Envar("QUOTA_DEFAULTS_FILE").String()
 
 	metricsPath = kingpin.Flag(
