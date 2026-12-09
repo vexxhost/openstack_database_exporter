@@ -34,8 +34,9 @@ Database URLs and exporter configuration remain the same.
 ## Octavia project quotas
 
 The Octavia collector exports `openstack_loadbalancer_quota_{loadbalancer,listener,pool,member,healthmonitor,l7policy,l7rule}`
-as gauges with `tenant`, `tenant_id`, `domain_id` and `type` labels. Every
-resource has `type="limit"` and `type="in_use"`; no reserved values are emitted.
+as gauges with `tenant`, `tenant_id`, `domain_id` and `type` labels. Each
+resource exposes current limits (`type="limit"`) and sampled usage
+(`type="in_use"`) when available. Octavia does not expose reserved measurements.
 Usage counts objects in each resource table with a nonempty project ID,
 excluding `provisioning_status='DELETED'`. ERROR and transitional states count.
 These are project counts, not per-load-balancer counts or traffic statistics.
@@ -46,9 +47,10 @@ these metrics do not guarantee that Octavia will accept another creation.
 Before enabling quota alerts, compare representative per-project counts with
 the service API, the cached accounting values and effective service defaults
 on a representative database snapshot. Investigate persistent differences rather
-than assuming they will resolve. Gate usage alerts on
-`openstack_loadbalancer_quota_up == 1`. For utilization ratios, filter limits
-with `limit > 0`: `-1` represents unlimited and `0` prohibits allocation.
+than assuming they will resolve. Use `openstack_loadbalancer_quota_up == 1` for rules
+that require complete coverage. Gating limit-only rules on this gauge hides
+valid limits during recount failures or while a new project awaits sampling.
+For utilization ratios, filter limits with `limit > 0`: `-1` represents unlimited and `0` prohibits allocation.
 Zero-limit violations need a separate `in_use > 0` check.
 
 Configure `--octavia.database-url` / `OCTAVIA_DATABASE_URL` and, for project names,
@@ -57,8 +59,7 @@ Without available project metadata, observed project IDs are retained as `tenant
 and `tenant_id`, and `domain_id` is empty. Idle projects cannot be discovered from
 Octavia alone. The project cache retains last successful metadata on a refresh
 failure; cached names/domains can therefore be stale. Orphaned projects in Octavia
-remain visible. Every known project has 14 quota samples; the success gauge has
-no labels.
+remain visible.
 
 Octavia configuration defaults are not stored in its database. The optional
 `--quota.defaults-file` / `QUOTA_DEFAULTS_FILE` supplies all seven effective
@@ -93,22 +94,45 @@ NULLs, fractions, overflow and values below `-1` are rejected.
 Programmatic `collector.Config` callers may omit `OctaviaQuotaDefaults` (nil)
 to use upstream defaults with a warning, or supply a complete map.
 
-`openstack_loadbalancer_quota_up` is an unlabeled gauge: `1` when quota
-collection succeeds (including an empty database), `0` when it fails. Both
-quota queries must succeed and resource identifiers must be recognized before
-any quota limit or usage sample is emitted. Failures log the operation and
-safe error classification, omit all quota samples and preserve unrelated
-metrics and a successful HTTP scrape. A failed initial Octavia connection also
-reports quota success as `0`; when Octavia is disabled this gauge is absent.
-Existing `openstack_loadbalancer_up` inventory health remains separate from quota health.
-The two quota database reads share a 5-second context deadline, configurable via
-`--octavia.quota-query-timeout` / `OCTAVIA_QUOTA_QUERY_TIMEOUT` (a positive Go
-duration, for example `4s`). Set this below your scrape timeout with room for
-other collection work and response delivery. The default assumes a scrape budget
-longer than five seconds; the exporter does not discover Prometheus settings.
-Other collectors and the existing Keystone metadata refresh retain their own
-behavior, so this is not a global scrape deadline. No schema indexes or
-migrations are added.
+Each scrape reads quota limits and resolves current project labels. After a
+successful limits read, a scrape can start one asynchronous resource recount.
+The triggering scrape uses the previously completed result without waiting for
+the new attempt. On startup, limits appear first. Usage appears
+on a later scrape after the first successful recount. Each collector waits at
+least 60 seconds after **completion** of any attempt before another scrape can
+start a recount. With 30-second scrapes, successful refreshes normally occur
+about every 90 seconds. Each exporter replica schedules its own recounts.
+A database statement can continue running after client cancellation.
+
+Usage is available while the latest completed recount succeeded and its age is
+at most 120 seconds. A failed refresh suppresses usage until recovery. Projects
+known at admission or present in the result receive zero for resources absent
+from a complete count. Newly discovered projects receive limits until sampled.
+A disappeared project with previously counted resources can remain visible
+until refresh or expiry.
+
+The following gauges have no exporter-added labels.
+
+| Gauge | Meaning |
+| --- | --- |
+| `openstack_loadbalancer_quota_up` | 1 when limits succeeded and usable counts cover every current project, including a successful empty view. A value of 0 can accompany valid limits and usage for covered projects. |
+| `openstack_loadbalancer_quota_usage_recount_up` | Outcome of the latest completed recount (1 for success, 0 for failure). Absent until the first completion. |
+| `openstack_loadbalancer_quota_usage_recount_last_success_timestamp_seconds` | Unix time of the last successful completion. Absent until first success and retained across failures and expiry until restart. |
+
+To check the latest outcome, use `openstack_loadbalancer_quota_usage_recount_up == 0`.
+For age in seconds, use
+`time() - openstack_loadbalancer_quota_usage_recount_last_success_timestamp_seconds`.
+
+Failed limits collection omits quota resource samples and retains known recount
+diagnostics. Prometheus target `up` describes the scrape, and
+`openstack_loadbalancer_up` describes inventory health. A successful HTTP
+response can carry partial quota data. Initial Octavia connection failure
+reports quota health as 0. Disabling Octavia omits these gauges.
+
+Both database reads have their own timeout, configured with
+`--octavia.quota-query-timeout` / `OCTAVIA_QUOTA_QUERY_TIMEOUT` (default
+`5s`). Allow room in the scrape budget for the limits query, shared database
+pool contention, Keystone metadata refresh, other collectors and response delivery.
 
 Measure query plans and latency on a representative snapshot before rollout.
 
