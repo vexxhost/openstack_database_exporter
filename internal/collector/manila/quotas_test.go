@@ -69,8 +69,7 @@ func TestQuotasCollector(t *testing.T) {
 	resolver := project.NewResolver(logger, keystonedb.New(metaDB), time.Hour)
 	rows := emptyQuotaRows()
 	rows[0].AddRow("shares", 777).AddRow("snapshot_gigabytes", 555).AddRow("backups", -1).AddRow("encryption_keys", 100)
-	rows[1].AddRow("p1", "shares", 0).AddRow("p1", "gigabytes", -1).AddRow("p1", "snapshots", -1).AddRow("p1", "per_share_gigabytes", 64).
-		AddRow("", "shares", 900).AddRow(nil, "shares", 900)
+	rows[1].AddRow("p1", "shares", 0).AddRow("p1", "gigabytes", -1).AddRow("p1", "snapshots", -1).AddRow("p1", "per_share_gigabytes", 64)
 	rows[2].AddRow("p1", "u1", "shares", 1).AddRow("user-only", "u2", "shares", 3)
 	for i, resource := range manilaQuotaResources {
 		if !resource.limitOnly {
@@ -96,13 +95,15 @@ func TestQuotasCollector(t *testing.T) {
 	registry.MustRegister(collector)
 	families, err := registry.Gather()
 	require.NoError(t, err)
-	require.Len(t, families, 19)
+	require.Len(t, families, 20)
 	projectIDs := []string{"p1", "idle", "user-only", "usage-only", "type-limit-only", "type-usage-only"}
 	samples := make(map[string]float64)
 	for _, family := range families {
 		name := family.GetName()
-		if name == "openstack_sharev2_quota_up" {
-			require.EqualValues(t, 1, family.Metric[0].GetGauge().GetValue())
+		if value, ok := map[string]float64{"openstack_sharev2_quota_up": 1, "openstack_sharev2_quota_skipped_records": 0}[name]; ok {
+			require.Len(t, family.Metric, 1)
+			require.Empty(t, family.Metric[0].Label)
+			require.Equal(t, value, family.Metric[0].GetGauge().GetValue())
 			continue
 		}
 		for _, metric := range family.Metric {
@@ -257,6 +258,7 @@ func TestQuotasCollectorFailures(t *testing.T) {
 				require.Contains(t, response.Body.String(), "openstack_sharev2_up 1\n")
 				require.Contains(t, response.Body.String(), "openstack_sharev2_shares_counter 0\n")
 				require.Contains(t, response.Body.String(), "openstack_nova_up 1\n")
+				require.NotContains(t, response.Body.String(), "openstack_sharev2_quota_skipped_records")
 				require.NotContains(t, response.Body.String(), "openstack_sharev2_quota_shares")
 				require.NotContains(t, response.Body.String(), "openstack_sharev2_share_type_quota_")
 				require.Contains(t, logs.String(), "Failed to collect manila quotas")
@@ -282,13 +284,12 @@ func TestQuotasCollectorEmptyAndInvalidDefaults(t *testing.T) {
 		reg.MustRegister(NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), defaults))
 		families, err := reg.Gather()
 		require.NoError(t, err)
-		require.Len(t, families, 1)
-		require.Equal(t, "openstack_sharev2_quota_up", families[0].GetName())
-		want := float64(1)
+		samples := quotaSamples(t, families)
 		if invalid {
-			want = 0
+			require.Equal(t, map[string]float64{"quota_up///": 0}, samples)
+		} else {
+			require.Equal(t, map[string]float64{"quota_up///": 1, "quota_skipped_records///": 0}, samples)
 		}
-		require.Equal(t, want, families[0].Metric[0].GetGauge().GetValue())
 		require.NoError(t, mock.ExpectationsWereMet())
 		mock.ExpectClose()
 		require.NoError(t, db.Close())
@@ -364,21 +365,24 @@ func TestQuotaErrorLogging(t *testing.T) {
 	}
 }
 
-// Invalid persisted values suppress scopes, never substitute a default limit.
+// Invalid persisted values suppress only limits that depend on them.
 func TestQuotasRejectInvalidRecordedLimits(t *testing.T) {
 	for _, index := range []int{0, 1, 4} {
 		for _, value := range []any{nil, -2} {
 			t.Run(fmt.Sprintf("query=%d/value=%v", index, value), func(t *testing.T) {
 				db, mock, err := sqlmock.New()
 				require.NoError(t, err)
-				defer func() { _ = db.Close() }()
+				t.Cleanup(func() { _ = db.Close() })
 				rows := emptyQuotaRows()
+				rows[0].AddRow("snapshots", 0).AddRow("gigabytes", -1)
 				rows[1].AddRow("healthy", "shares", 23)
-				rows[3].AddRow("healthy", nil, "shares", 7, 2)
-				rows[4].AddRow("healthy", "gold", "gold", "shares", 11)
-				rows[5].AddRow("healthy", "gold", "gold", nil, "shares", 4, 1)
-				rows[3].AddRow("affected", nil, "shares", 3, 1)
-				rows[4].AddRow("affected", "silver", "silver", "shares", 9)
+				rows[3].AddRow("healthy", nil, "shares", 7, 2).
+					AddRow("affected", nil, "shares", 3, 1).
+					AddRow("inheriting", nil, "shares", 2, -1)
+				rows[4].AddRow("healthy", "gold", "gold", "shares", 11).
+					AddRow("affected", "silver", "silver", "shares", 9)
+				rows[5].AddRow("healthy", "gold", "gold", nil, "shares", 4, 1).
+					AddRow("affected", "gold", "gold", nil, "shares", 1, -1)
 				switch index {
 				case 0:
 					rows[0].AddRow("shares", value)
@@ -393,41 +397,82 @@ func TestQuotasRejectInvalidRecordedLimits(t *testing.T) {
 				reg.MustRegister(NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), nil))
 				families, err := reg.Gather()
 				require.NoError(t, err)
-				counts := map[string]int{}
-				for _, family := range families {
-					if family.GetName() == "openstack_sharev2_quota_up" {
-						require.EqualValues(t, 0, family.Metric[0].GetGauge().GetValue())
-						continue
-					}
-					for _, metric := range family.Metric {
-						labels := map[string]string{}
-						for _, label := range metric.Label {
-							labels[label.GetName()] = label.GetValue()
-						}
-						scope := labels["tenant_id"] + "/" + labels["share_type"]
-						counts[scope]++
-						if family.GetName() == "openstack_sharev2_quota_shares" && labels["tenant_id"] == "healthy" {
-							require.Equal(t, map[string]float64{"limit": 23, "in_use": 7, "reserved": 2}[labels["type"]], metric.GetGauge().GetValue())
-						}
-						if family.GetName() == "openstack_sharev2_share_type_quota_shares" && labels["tenant_id"] == "healthy" {
-							require.Equal(t, map[string]float64{"limit": 11, "in_use": 4, "reserved": 1}[labels["type"]], metric.GetGauge().GetValue())
-						}
-					}
-				}
+				samples := quotaSamples(t, families)
+				requireQuotaSamples(t, samples, map[string]float64{
+					"quota_up///": 1, "quota_skipped_records///": 1,
+					"quota_shares/healthy//limit": 23, "quota_shares/healthy//in_use": 7, "quota_shares/healthy//reserved": 2,
+					"share_type_quota_shares/healthy/gold/limit": 11, "share_type_quota_shares/healthy/gold/in_use": 4, "share_type_quota_shares/healthy/gold/reserved": 1,
+					"quota_shares/affected//in_use": 3, "quota_shares/affected//reserved": 1,
+					"share_type_quota_shares/affected/gold/in_use": 1, "share_type_quota_shares/affected/gold/reserved": -1,
+					"share_type_quota_shares/affected/silver/limit": 9,
+					"quota_shares/inheriting//in_use":               2, "quota_shares/inheriting//reserved": -1,
+					"quota_snapshots/affected//limit": 0, "quota_bytes/affected//limit": -1,
+					"quota_backups/affected//limit": 10, "share_type_quota_snapshots/affected/gold/limit": 0,
+				})
+				require.NotContains(t, samples, "share_type_quota_shares/affected/gold/limit")
+				wantCount := 3*34 + 3*18 + 2 - 1
 				if index == 0 {
-					require.Len(t, families, 1) // Shared defaults fail closed for all projects.
-					require.Empty(t, counts)
+					require.NotContains(t, samples, "quota_shares/inheriting//limit")
+					wantCount -= 2
 				} else {
-					expected := map[string]int{"healthy/": 34, "healthy/gold": 18}
-					if index == 4 { // A bad type leaves its project and sibling type valid.
-						expected["affected/"] = 34
-						expected["affected/silver"] = 18
-					}
-					require.Equal(t, expected, counts)
+					requireQuotaSamples(t, samples, map[string]float64{"quota_shares/inheriting//limit": 50})
 				}
+				if index == 0 || index == 1 {
+					require.NotContains(t, samples, "quota_shares/affected//limit")
+					if index == 1 {
+						wantCount--
+					}
+				} else {
+					requireQuotaSamples(t, samples, map[string]float64{"quota_shares/affected//limit": 50})
+				}
+				require.Len(t, samples, wantCount)
 				require.NoError(t, mock.ExpectationsWereMet())
 			})
 		}
+	}
+}
+
+func quotaSamples(t *testing.T, families []*dto.MetricFamily) map[string]float64 {
+	t.Helper()
+	samples := map[string]float64{}
+	for _, family := range families {
+		name := strings.TrimPrefix(family.GetName(), "openstack_sharev2_")
+		require.Equal(t, dto.MetricType_GAUGE, family.GetType(), name)
+		for _, metric := range family.Metric {
+			labels := map[string]string{}
+			for _, label := range metric.Label {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if name == "quota_up" || name == "quota_skipped_records" {
+				require.Len(t, family.Metric, 1)
+				require.Empty(t, labels)
+			} else {
+				require.Contains(t, labels, "domain_id")
+				require.Equal(t, labels["tenant_id"], labels["tenant"])
+				require.NotEmpty(t, labels["tenant_id"])
+				require.Contains(t, []string{"limit", "in_use", "reserved"}, labels["type"])
+				if strings.HasPrefix(name, "share_type_quota_") {
+					require.Len(t, labels, 6)
+					require.NotEmpty(t, labels["share_type"])
+					require.Contains(t, labels, "share_type_name")
+				} else {
+					require.Len(t, labels, 4)
+				}
+			}
+			key := strings.Join([]string{name, labels["tenant_id"], labels["share_type"], labels["type"]}, "/")
+			require.NotContains(t, samples, key)
+			require.NotNil(t, metric.Gauge)
+			samples[key] = metric.GetGauge().GetValue()
+		}
+	}
+	return samples
+}
+
+func requireQuotaSamples(t *testing.T, samples, expected map[string]float64) {
+	t.Helper()
+	for key, value := range expected {
+		require.Contains(t, samples, key)
+		require.Equal(t, value, samples[key], key)
 	}
 }
 
@@ -452,7 +497,7 @@ func TestQuotasMetricContracts(t *testing.T) {
 		"quota_backup_bytes", "quota_per_share_bytes",
 		"share_type_quota_shares", "share_type_quota_bytes", "share_type_quota_snapshots",
 		"share_type_quota_snapshot_bytes", "share_type_quota_share_replicas", "share_type_quota_replica_bytes",
-		"quota_up",
+		"quota_up", "quota_skipped_records",
 	}
 	for range 2 {
 		families, err := registry.Gather()
@@ -462,10 +507,10 @@ func TestQuotasMetricContracts(t *testing.T) {
 			name := strings.TrimPrefix(family.GetName(), "openstack_sharev2_")
 			gotNames = append(gotNames, name)
 			require.Equal(t, dto.MetricType_GAUGE, family.GetType(), name)
-			if name == "quota_up" {
+			if value, ok := map[string]float64{"quota_up": 1, "quota_skipped_records": 0}[name]; ok {
 				require.Len(t, family.Metric, 1)
 				require.Empty(t, family.Metric[0].Label)
-				require.EqualValues(t, 1, family.Metric[0].GetGauge().GetValue())
+				require.Equal(t, value, family.Metric[0].GetGauge().GetValue())
 				continue
 			}
 			labels := []string{"tenant", "tenant_id", "domain_id", "type"}
@@ -499,13 +544,10 @@ func TestQuotasRawAccounting(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		typeName driver.Value
-		included bool
 	}{
-		{"active named type", "gold", true},
-		{"active empty name", "", true},
-		{"active SQL NULL name", nil, false},
-		{"deleted type", nil, false},
-		{"missing type", nil, false},
+		{"named type", "gold"},
+		{"empty name", ""},
+		{"SQL NULL name", nil}, // Active unnamed, deleted and missing names have the same query representation.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
@@ -515,9 +557,8 @@ func TestQuotasRawAccounting(t *testing.T) {
 			registry := prometheus.NewPedanticRegistry()
 			registry.MustRegister(NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), nil))
 			var previous map[string]float64
-			for scrape := range 2 {
-				// The query scopes overlap logically; only project rows contribute
-				// to project totals. NULL components must be zero independently.
+			for scrape := range 3 {
+				// These are individual raw rows returned by the released queries.
 				data := [][][]driver.Value{
 					{{"shares", 80}},
 					{{"p", "shares", 20}},
@@ -525,26 +566,25 @@ func TestQuotasRawAccounting(t *testing.T) {
 					{
 						{"p", "u1", "shares", 2, 1}, {"p", "u2", "shares", 3, 2}, {"p", nil, "shares", -7, -5},
 						{"p", "u1", "gigabytes", 2147483647, -2147483648}, {"p", "u2", "gigabytes", 2147483647, -2147483648},
-						{"p", "u1", "snapshots", nil, 5}, {"p", "u2", "snapshots", -3, nil},
+						{"p", "u1", "snapshots", nil, 5}, {"p", "u2", "snapshots", -3, 0},
 						{"p", nil, "backups", nil, nil}, {"null-only", nil, "backups", nil, nil},
-						{nil, "u1", "shares", 999, 999}, {"", "u1", "shares", 999, 999},
+						{"p", nil, "share_groups", 0, 0},
 					},
-					{
-						{"p", "t", tc.typeName, "shares", 10},
-						// Excluded type metadata must not discover an owner or fail
-						// validation of an otherwise healthy collection.
-						{"ignored-limit-only", "gone", nil, "shares", -2},
-					},
+					{{"p", "t", tc.typeName, "shares", 10}},
 					{
 						{"p", "t", tc.typeName, "u1", "shares", 4, 2}, {"p", "t", tc.typeName, "u2", "shares", -1, nil},
-						{"p", "t", tc.typeName, nil, "shares", nil, -3},
+						{"p", "t", tc.typeName, nil, "shares", 0, -3},
 						{"p", "t", tc.typeName, "u1", "gigabytes", 2147483647, -2147483648},
 						{"p", "t", tc.typeName, "u2", "gigabytes", 2147483647, -2147483648},
 						{"p", "t", tc.typeName, nil, "snapshots", nil, nil},
-						{"ignored-usage-only", "gone", nil, nil, "shares", 999, 999},
-						{nil, "t", "gold", nil, "shares", 999, 999}, {"", "t", "gold", nil, "shares", 999, 999},
-						{"p", nil, "gold", nil, "shares", 999, 999}, {"p", "", "gold", nil, "shares", 999, 999},
 					},
+				}
+				if scrape == 2 {
+					data[3][5][3] = 2 // Repair the NULL snapshot usage.
+					data[3][7][3], data[3][7][4] = 4, 0
+					data[3][8][3], data[3][8][4] = 0, 0
+					data[5][1][6] = 0
+					data[5][5][5], data[5][5][6] = 0, 0
 				}
 				rows := emptyQuotaRows()
 				for i, records := range data {
@@ -558,55 +598,135 @@ func TestQuotasRawAccounting(t *testing.T) {
 				expectQuotaRows(mock, rows)
 				families, err := registry.Gather()
 				require.NoError(t, err)
-				samples := map[string]float64{}
+				require.Len(t, families, 20)
+				wantName, _ := tc.typeName.(string)
+				nameLabel := "share_type_name"
 				for _, family := range families {
-					for _, metric := range family.Metric {
-						labels := map[string]string{}
-						for _, label := range metric.Label {
-							labels[label.GetName()] = label.GetValue()
-						}
-						if family.GetName() != "openstack_sharev2_quota_up" {
-							require.NotContains(t, []string{"ignored-limit-only", "ignored-usage-only", ""}, labels["tenant_id"], family.GetName())
-						}
-						samples[strings.Join([]string{family.GetName(), labels["tenant_id"], labels["share_type"], labels["type"]}, "/")] = metric.GetGauge().GetValue()
-						if strings.HasPrefix(family.GetName(), "openstack_sharev2_share_type_quota_") {
-							require.Equal(t, tc.typeName, labels["share_type_name"])
+					if strings.HasPrefix(family.GetName(), "openstack_sharev2_share_type_quota_") {
+						for _, metric := range family.Metric {
+							require.Contains(t, metric.Label, &dto.LabelPair{Name: &nameLabel, Value: &wantName})
 						}
 					}
 				}
-				for key, value := range map[string]float64{
+				samples := quotaSamples(t, families)
+				requireQuotaSamples(t, samples, map[string]float64{
 					"quota_up///":           1,
 					"quota_shares/p//limit": 20, "quota_shares/p//in_use": -2, "quota_shares/p//reserved": -2,
 					"quota_shares/user-only//limit": 80,
-					"quota_bytes/p//in_use":         float64(4294967294) * (1 << 30),
-					"quota_bytes/p//reserved":       float64(-4294967296) * (1 << 30),
-					"quota_snapshots/p//in_use":     -3, "quota_snapshots/p//reserved": 5,
-					"quota_backups/p//in_use": 0, "quota_backups/p//reserved": 0,
-					"quota_backups/null-only//in_use": 0, "quota_backups/null-only//reserved": 0,
-				} {
-					require.Contains(t, samples, "openstack_sharev2_"+key)
-					require.Equal(t, value, samples["openstack_sharev2_"+key], key)
-				}
-				if tc.included {
-					require.Len(t, families, 19)
-					for key, value := range map[string]float64{
-						"shares/p/t/limit": 10, "shares/p/t/in_use": 3, "shares/p/t/reserved": -1,
-						"bytes/p/t/in_use":     float64(4294967294) * (1 << 30),
-						"bytes/p/t/reserved":   float64(-4294967296) * (1 << 30),
-						"snapshots/p/t/in_use": 0, "snapshots/p/t/reserved": 0,
+					"quota_bytes/p//in_use":         float64(4294967294) * (1 << 30), "quota_bytes/p//reserved": float64(-4294967296) * (1 << 30),
+					"quota_snapshots/p//limit": 50, "quota_snapshots/p//reserved": 5,
+					"quota_backups/p//limit": 10, "quota_backups/null-only//limit": 10,
+					"quota_share_groups/p//in_use": 0, "quota_share_groups/p//reserved": 0,
+					"quota_backups/user-only//in_use": 0, "quota_backups/user-only//reserved": 0,
+					"share_type_quota_shares/p/t/limit": 10, "share_type_quota_shares/p/t/in_use": 3,
+					"share_type_quota_bytes/p/t/in_use":   float64(4294967294) * (1 << 30),
+					"share_type_quota_bytes/p/t/reserved": float64(-4294967296) * (1 << 30),
+				})
+				if scrape < 2 {
+					requireQuotaSamples(t, samples, map[string]float64{"quota_skipped_records///": 5})
+					for _, absent := range []string{
+						"quota_snapshots/p//in_use", "quota_backups/p//in_use", "quota_backups/p//reserved",
+						"quota_backups/null-only//in_use", "quota_backups/null-only//reserved",
+						"share_type_quota_shares/p/t/reserved",
+						"share_type_quota_snapshots/p/t/in_use", "share_type_quota_snapshots/p/t/reserved",
 					} {
-						require.Contains(t, samples, "openstack_sharev2_share_type_quota_"+key)
-						require.Equal(t, value, samples["openstack_sharev2_share_type_quota_"+key], key)
+						require.NotContains(t, samples, absent)
 					}
+					require.Len(t, samples, 3*34+18+2-8)
+					if scrape == 1 {
+						require.Equal(t, previous, samples, "reversed rows changed accounting")
+					}
+					previous = samples
 				} else {
-					require.Len(t, families, 13) // Project quotas plus healthy collection; no phantom type scopes.
+					requireQuotaSamples(t, samples, map[string]float64{
+						"quota_skipped_records///":  0,
+						"quota_snapshots/p//in_use": -1, "quota_backups/p//in_use": 4, "quota_backups/p//reserved": 0,
+						"quota_backups/null-only//in_use": 0, "quota_backups/null-only//reserved": 0,
+						"share_type_quota_shares/p/t/reserved":  -1,
+						"share_type_quota_snapshots/p/t/in_use": 0, "share_type_quota_snapshots/p/t/reserved": 0,
+					})
+					require.Len(t, samples, 3*34+18+2)
 				}
-				if previous != nil {
-					require.Equal(t, previous, samples, "reversed raw rows or repeated scrape changed accounting")
-				}
-				previous = samples
 			}
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestQuotasCollectorNoUsableRecords(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), nil))
+	rows := emptyQuotaRows()
+	rows[0].AddRow("shares", nil)
+	rows[4].AddRow("p", "", nil, "shares", 20)
+	// An empty type ID can reach the collector. A NULL ID in this result
+	// exercises the defensive boundary check; SQL selects it as project usage.
+	rows[5].AddRow("p", "", nil, "u", "shares", nil, nil).
+		AddRow("p", nil, nil, "u", "shares", 8, 1)
+	expectQuotaRows(mock, rows)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	require.Equal(t, map[string]float64{"quota_up///": 0, "quota_skipped_records///": 4}, quotaSamples(t, families))
+
+	// Even when every returned row is invalid, usable limits and unrelated
+	// resources can remain after an identifiable accounting row is omitted.
+	rows = emptyQuotaRows()
+	rows[3].AddRow("p", nil, "shares", nil, nil)
+	expectQuotaRows(mock, rows)
+	families, err = reg.Gather()
+	require.NoError(t, err)
+	samples := quotaSamples(t, families)
+	requireQuotaSamples(t, samples, map[string]float64{
+		"quota_up///": 1, "quota_skipped_records///": 1,
+		"quota_shares/p//limit": 50, "quota_backups/p//in_use": 0, "quota_backups/p//reserved": 0,
+	})
+	require.NotContains(t, samples, "quota_shares/p//in_use")
+	require.NotContains(t, samples, "quota_shares/p//reserved")
+	require.Len(t, samples, 34)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestQuotasUnnamedShareTypes(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), nil))
+	rows := emptyQuotaRows()
+	rows[1].AddRow("p", "shares", 20)
+	// Project accounting covers the three types and two untyped shares.
+	rows[3].AddRow("p", "u", "shares", 7, 3).AddRow("p", nil, "shares", 2, 0)
+	rows[4].AddRow("p", "gone-1", nil, "shares", 8).AddRow("p", "gone-2", nil, "shares", 0)
+	rows[5].AddRow("p", "active", "gold", "u", "shares", 4, 2).
+		AddRow("p", "gone-1", nil, "u", "shares", 2, 1).
+		AddRow("p", "gone-2", nil, "u", "shares", 1, 0)
+	expectQuotaRows(mock, rows)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	samples := quotaSamples(t, families)
+	requireQuotaSamples(t, samples, map[string]float64{
+		"quota_up///": 1, "quota_skipped_records///": 0,
+		"quota_shares/p//limit": 20, "quota_shares/p//in_use": 9, "quota_shares/p//reserved": 3,
+		"share_type_quota_shares/p/active/limit": 20, "share_type_quota_shares/p/active/in_use": 4, "share_type_quota_shares/p/active/reserved": 2,
+		"share_type_quota_shares/p/gone-1/limit": 8, "share_type_quota_shares/p/gone-1/in_use": 2, "share_type_quota_shares/p/gone-1/reserved": 1,
+		"share_type_quota_shares/p/gone-2/limit": 0, "share_type_quota_shares/p/gone-2/in_use": 1, "share_type_quota_shares/p/gone-2/reserved": 0,
+	})
+	require.Len(t, samples, 34+3*18+2)
+	for _, family := range families {
+		if strings.HasPrefix(family.GetName(), "openstack_sharev2_share_type_quota_") {
+			for _, metric := range family.Metric {
+				labels := map[string]string{}
+				for _, label := range metric.Label {
+					labels[label.GetName()] = label.GetValue()
+				}
+				require.Equal(t, map[string]string{"active": "gold", "gone-1": "", "gone-2": ""}[labels["share_type"]], labels["share_type_name"])
+			}
+		}
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -173,17 +173,28 @@ are not added again. These values describe provisioned quota consumption, not
 physical backend consumption. The reads share a deadline but are not a single
 transactional snapshot.
 
+Each accounting component is summed independently. A NULL `in_use` or
+`reserved` in any contributing row omits that component for the affected
+project/resource or project/share-type/resource. The other component and
+separately calculated totals remain available when valid. A numeric zero is
+valid. A scope with no records for a resource still reports zero usage and
+reservations.
+
 Limits use configured defaults, then the persisted `default` quota class, then
 project overrides, then share-type overrides. Share-type limits inherit project
-limits where no type override exists. User overrides discover project owners
-but never replace project limits. Usage-only and override-only owners remain
-visible. Configure Keystone for project names, domains and idle projects;
+limits where no type override exists. A stored NULL or limit below `-1` omits
+the affected effective limit wherever it would take precedence. An applicable
+explicit limit still takes precedence over an invalid inherited value. The
+configured fallback applies when the stored default for the resource is absent.
+Usage, reservations and other resource limits remain available independently.
+User overrides discover project owners but never replace project limits.
+Usage-only and override-only owners remain visible. Configure Keystone for
+project names, domains and idle projects;
 without metadata the owner ID becomes `tenant` and `domain_id` is empty.
-Share-type scopes are discovered from limits or usage for active share types.
-A SQL NULL share-type name omits that type's quota series, since the database
-API also uses NULL for deleted or missing types. This includes active types
-whose name is NULL. An empty but non-NULL name remains valid. This omission
-does not fail quota collection or remove independent project accounting.
+Limits and usage with a share-type ID still identify their type when its joined
+name is NULL. Deleted, missing and unnamed share types retain their
+`share_type` ID with an empty `share_type_name`. Untyped usage belongs to
+project accounting.
 
 Use the existing `--quota.defaults-file` / `QUOTA_DEFAULTS_FILE` for effective
 Manila `[quota]` settings. Source capacity settings remain in GiB:
@@ -216,14 +227,43 @@ above and logs a warning. Keep customized defaults synchronized with
 deadline for the six quota reads (default `5s`, positive Go duration). Leave
 room within the scrape timeout for inventory and project metadata collection.
 
-`openstack_sharev2_quota_up` is an unlabeled gauge: `1` for complete quota
-collection, including an empty database, and `0` on failure. Query failures or
-invalid shared defaults omit quota data. Invalid project or share-type limits
-omit the affected scope (and types inheriting an invalid project) while retaining
-valid scopes with `quota_up=0`. Gate quota alerts on this gauge. Inventory health
-remains `openstack_sharev2_up`; a quota failure can leave inventory and other
-services available through HTTP 200. An initial connection failure reports both
-health gauges as zero.
+`openstack_sharev2_quota_up` reports whether collection produced usable quota
+data or a valid empty result. The unlabeled
+`openstack_sharev2_quota_skipped_records` gauge counts invalid query result rows
+per scrape. A row counts once when any of its exported fields is invalid,
+including a missing required identity. One row can affect multiple samples.
+Missing share-type names and resources outside the exported quota set have no
+effect on the count.
+
+| Collection outcome | `quota_up` | `quota_skipped_records` |
+| --- | --- | --- |
+| Complete collection with values | 1 | 0 |
+| Valid empty result | 1 | 0 |
+| Usable results with invalid data omitted | 1 | Positive |
+| Queries succeed but invalid rows leave no usable quota samples | 0 | Positive |
+| Query, connection or configuration failure | 0 | Absent |
+
+Inventory health remains independent at `openstack_sharev2_up`. A quota
+failure can leave inventory and other services available through HTTP 200.
+An initial connection failure reports both health gauges as zero.
+
+Quota utilization alerts can keep their health gate and continue evaluating
+available samples during partial collection. Match usage and limit series by
+their scope labels and require a positive finite limit. A missing usage or
+limit sample leaves the corresponding result absent. For example, with
+`job` and `instance` identifying the scrape target:
+
+```promql
+(
+  openstack_sharev2_quota_shares{type="in_use"}
+  / ignoring(type) (openstack_sharev2_quota_shares{type="limit"} > 0)
+  > 0.9
+) and on(job, instance) (openstack_sharev2_quota_up == 1)
+```
+
+Alert on omitted data with `openstack_sharev2_quota_skipped_records > 0` and
+track quota availability separately with `openstack_sharev2_quota_up == 0`.
+Use Prometheus target health for failed scrapes.
 
 Inventory uses `ShareGetInventory` to emit one record per logical share,
 including zero-instance shares and retained soft-deleted shares whose row is
@@ -244,6 +284,10 @@ This contribution uses the raw project/share-type quota queries and
 `ShareGetInventory` from
 [vexxhost/openstackdb#12](https://github.com/vexxhost/openstackdb/pull/12),
 released in openstackdb v0.4.0 alongside the inherited Octavia queries.
+The quota usage queries preserve NULL accounting fields and filter out rows
+without a project ID before returning results. The skipped-record gauge covers
+only returned rows. A row that fails decoding in the repository API causes a
+query failure.
 
 ## Designate
 

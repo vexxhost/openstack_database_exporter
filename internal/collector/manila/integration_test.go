@@ -127,7 +127,7 @@ func TestIntegration_QuotasCollector(t *testing.T) {
 		`INSERT INTO quota_classes (class_name, resource, hard_limit, deleted) VALUES ('default', 'shares', 80, 0)`,
 		`INSERT INTO quotas (project_id, resource, hard_limit, deleted) VALUES ('p1', 'shares', 20, 0), ('p1', 'per_share_gigabytes', 64, 0)`,
 		`INSERT INTO project_user_quotas (project_id, user_id, resource, hard_limit, deleted) VALUES ('p1', 'u1', 'shares', 1, 0)`,
-		`INSERT INTO project_share_type_quotas (project_id, share_type_id, resource, hard_limit, deleted) VALUES ('p1', 't1', 'shares', 10, 0), ('type-only', 't1', 'shares', -1, 0)`,
+		`INSERT INTO project_share_type_quotas (project_id, share_type_id, resource, hard_limit, deleted) VALUES ('p1', 't1', 'shares', 10, 0), ('type-only', 't1', 'shares', -1, 0), ('p1', 'retired', 'shares', 0, 0)`,
 		`INSERT INTO quota_usages (project_id, user_id, share_type_id, resource, in_use, reserved, deleted) VALUES
         ('p1', 'u1', NULL, 'shares', 2, 1, 0), ('p1', 'u2', NULL, 'shares', 3, 2, 0),
         ('p1', NULL, 't1', 'shares', 5, 3, 0), ('p1', NULL, 't2', 'shares', 5, 3, 0), ('p1', NULL, 'retired', 'shares', 999, 999, 0), ('p1', NULL, 't1', 'shares', 999, 999, -1), ('p1', 'u1', NULL, 'shares', 999, 999, -1),
@@ -167,7 +167,10 @@ func TestIntegration_QuotasCollector(t *testing.T) {
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t1",share_type_name="gold",tenant="p1",tenant_id="p1",type="reserved"} 3`,
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t2",share_type_name="silver",tenant="p1",tenant_id="p1",type="in_use"} 5`,
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t2",share_type_name="silver",tenant="p1",tenant_id="p1",type="limit"} 20`,
-		`openstack_sharev2_quota_up 1`, `openstack_sharev2_up 1`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="retired",share_type_name="",tenant="p1",tenant_id="p1",type="in_use"} 999`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="retired",share_type_name="",tenant="p1",tenant_id="p1",type="reserved"} 999`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="retired",share_type_name="",tenant="p1",tenant_id="p1",type="limit"} 0`,
+		`openstack_sharev2_quota_up 1`, `openstack_sharev2_quota_skipped_records 0`, `openstack_sharev2_up 1`,
 	} {
 		require.Contains(t, body, line+"\n")
 	}
@@ -188,12 +191,54 @@ func TestIntegration_QuotasCollector(t *testing.T) {
 	}
 	require.Equal(t, []float64{64 * (1 << 30)}, perShareLimits)
 	require.NotContains(t, body, `tenant_id="deleted-only"`)
-	require.NotContains(t, body, `share_type="retired"`)
 	for _, line := range strings.Split(body, "\n") {
 		if strings.HasPrefix(line, "openstack_sharev2_quota_per_share_bytes{") {
 			require.Contains(t, line, `type="limit"`)
 		}
 	}
+	// The real repository returns each nullable contribution. Mix corrupt and
+	// valid rows in both query scopes to exercise completeness across rows.
+	itest.SeedSQL(t, db,
+		`UPDATE quota_classes SET hard_limit = NULL WHERE deleted = 0 AND resource = 'shares'`,
+		`INSERT INTO quota_usages (project_id, user_id, share_type_id, resource, in_use, reserved, deleted) VALUES
+        ('p1', 'broken', NULL, 'shares', NULL, -1, 0),
+        ('p1', 'broken', 't2', 'shares', 0, NULL, 0),
+        ('p1', 'broken', NULL, 'backups', NULL, NULL, 0),
+        ('p1', 'broken', '', 'shares', 1, 1, 0)`,
+	)
+	body = scrape()
+	for _, line := range []string{
+		`openstack_sharev2_quota_up 1`, `openstack_sharev2_quota_skipped_records 5`, `openstack_sharev2_up 1`,
+		`openstack_sharev2_quota_shares{domain_id="",tenant="p1",tenant_id="p1",type="reserved"} 2`,
+		`openstack_sharev2_quota_shares{domain_id="",tenant="p1",tenant_id="p1",type="limit"} 20`,
+		`openstack_sharev2_quota_shares{domain_id="",tenant="usage-only",tenant_id="usage-only",type="in_use"} 4`,
+		`openstack_sharev2_quota_shares{domain_id="",tenant="usage-only",tenant_id="usage-only",type="reserved"} 1`,
+		`openstack_sharev2_quota_backups{domain_id="",tenant="p1",tenant_id="p1",type="limit"} 10`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t1",share_type_name="gold",tenant="p1",tenant_id="p1",type="in_use"} 5`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t1",share_type_name="gold",tenant="p1",tenant_id="p1",type="reserved"} 3`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t2",share_type_name="silver",tenant="p1",tenant_id="p1",type="in_use"} 5`,
+	} {
+		require.Contains(t, body, line+"\n")
+	}
+	for _, sample := range []string{
+		`openstack_sharev2_quota_shares{domain_id="",tenant="p1",tenant_id="p1",type="in_use"}`,
+		`openstack_sharev2_quota_shares{domain_id="",tenant="usage-only",tenant_id="usage-only",type="limit"}`,
+		`openstack_sharev2_quota_backups{domain_id="",tenant="p1",tenant_id="p1",type="in_use"}`,
+		`openstack_sharev2_quota_backups{domain_id="",tenant="p1",tenant_id="p1",type="reserved"}`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t2",share_type_name="silver",tenant="p1",tenant_id="p1",type="reserved"}`,
+		`share_type=""`,
+	} {
+		require.NotContains(t, body, sample)
+	}
+	itest.SeedSQL(t, db,
+		`UPDATE quota_usages SET deleted = id WHERE user_id = 'broken'`,
+		`UPDATE quota_classes SET hard_limit = 80 WHERE deleted = 0 AND resource = 'shares'`,
+	)
+	body = scrape()
+	require.Contains(t, body, "openstack_sharev2_quota_skipped_records 0\n")
+	require.Contains(t, body, `openstack_sharev2_quota_shares{domain_id="",tenant="p1",tenant_id="p1",type="in_use"} 5`+"\n")
+	require.Contains(t, body, `openstack_sharev2_quota_shares{domain_id="",tenant="usage-only",tenant_id="usage-only",type="limit"} 80`+"\n")
+
 	// A broken quota table must leave real inventory metrics available over HTTP.
 	itest.SeedSQL(t, db, "DROP TABLE quota_usages")
 	body = scrape()
@@ -201,4 +246,5 @@ func TestIntegration_QuotasCollector(t *testing.T) {
 	require.Contains(t, body, "openstack_sharev2_up 1\n")
 	require.Contains(t, body, "openstack_sharev2_shares_counter 0\n")
 	require.NotContains(t, body, "openstack_sharev2_quota_shares")
+	require.NotContains(t, body, "openstack_sharev2_quota_skipped_records")
 }

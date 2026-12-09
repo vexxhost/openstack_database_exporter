@@ -39,7 +39,12 @@ const quotaQueryTimeout = 5 * time.Second
 
 var quotaUpDesc = prometheus.NewDesc(
 	prometheus.BuildFQName(Namespace, Subsystem, "quota_up"),
-	"Whether Manila quota collection succeeded (1) or failed (0).", nil, nil,
+	"Whether Manila quota collection yielded usable data or a valid empty result (1), or failed (0).", nil, nil,
+)
+
+var quotaSkippedRecordsDesc = prometheus.NewDesc(
+	prometheus.BuildFQName(Namespace, Subsystem, "quota_skipped_records"),
+	"Number of invalid Manila quota query rows with data omitted during this collection.", nil, nil,
 )
 
 var manilaQuotaDescs, manilaShareTypeQuotaDescs = quotaDescriptions()
@@ -72,16 +77,57 @@ func quotaDescriptions() (map[string]*prometheus.Desc, map[string]*prometheus.De
 	return projects, shareTypes
 }
 
-type quotaUsage struct{ inUse, reserved int64 }
+type quotaUsage struct {
+	inUse, reserved                     int64
+	inUseIncomplete, reservedIncomplete bool
+}
+
+// A missing limit inherits the lower-priority value. A present invalid limit
+// blocks inheritance at this scope.
+type quotaLimits map[string]sql.NullInt32
+
+func (limits quotaLimits) record(resource string, value sql.NullInt32) bool {
+	valid := value.Valid && value.Int32 >= -1
+	if previous, exists := limits[resource]; !exists || previous.Valid {
+		// If duplicate rows include an invalid value, the effective limit is
+		// ambiguous regardless of their order.
+		value.Valid = valid
+		limits[resource] = value
+	}
+	return valid
+}
+
+func (limits quotaLimits) resolve(resource string, inherited sql.NullInt32) sql.NullInt32 {
+	if value, exists := limits[resource]; exists {
+		return value
+	}
+	return inherited
+}
+
 type quotaScope struct {
-	invalid       bool // Invalid recorded limits suppress this entire scope.
-	limits        map[string]int32
+	limits        quotaLimits
 	usage         map[string]quotaUsage
 	shareTypeName string
 }
 
 func newQuotaScope() *quotaScope {
-	return &quotaScope{limits: make(map[string]int32), usage: make(map[string]quotaUsage)}
+	return &quotaScope{limits: make(quotaLimits), usage: make(map[string]quotaUsage)}
+}
+
+func (scope *quotaScope) addUsage(resource string, inUse, reserved sql.NullInt32) bool {
+	usage := scope.usage[resource]
+	if inUse.Valid {
+		usage.inUse += int64(inUse.Int32)
+	} else {
+		usage.inUseIncomplete = true
+	}
+	if reserved.Valid {
+		usage.reserved += int64(reserved.Int32)
+	} else {
+		usage.reservedIncomplete = true
+	}
+	scope.usage[resource] = usage
+	return inUse.Valid && reserved.Valid
 }
 
 type shareTypeKey struct{ projectID, shareTypeID string }
@@ -121,6 +167,7 @@ func NewQuotasCollector(db *sql.DB, logger *slog.Logger, resolver *project.Resol
 
 func (c *QuotasCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- quotaUpDesc
+	ch <- quotaSkippedRecordsDesc
 	for _, desc := range manilaQuotaDescs {
 		ch <- desc
 	}
@@ -169,17 +216,13 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 
-	effectiveDefaults := make(QuotaDefaults, len(c.defaults))
-	for resource, value := range c.defaults {
-		effectiveDefaults[resource] = value
-	}
+	skipped := 0
+	classLimits := make(quotaLimits)
 	for _, row := range defaults {
-		if _, tracked := effectiveDefaults[row.Resource.String]; tracked && row.Resource.Valid {
-			if !validRecordedLimit(row.HardLimit) {
-				c.fail(ch, "validate default limit", errors.New("invalid persisted quota limit"))
-				return
-			}
-			effectiveDefaults[row.Resource.String] = row.HardLimit.Int32
+		if !row.Resource.Valid || row.Resource.String == "" {
+			skipped++
+		} else if _, tracked := c.defaults[row.Resource.String]; tracked && !classLimits.record(row.Resource.String, row.HardLimit) {
+			skipped++
 		}
 	}
 	projects := make(map[string]*quotaScope)
@@ -190,28 +233,27 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		return projects[pid]
 	}
 	types := make(map[shareTypeKey]*quotaScope)
-	ensureType := func(pid, tid, name string) *quotaScope {
+	ensureType := func(pid, tid string, name sql.NullString) *quotaScope {
 		ensureProject(pid)
 		key := shareTypeKey{pid, tid}
 		if types[key] == nil {
 			types[key] = newQuotaScope()
 		}
-		types[key].shareTypeName = name
+		if name.Valid {
+			types[key].shareTypeName = name.String
+		}
 		return types[key]
 	}
-	complete := true
 	for _, row := range limits {
-		if row.ProjectID.Valid && row.ProjectID.String != "" {
-			scope := ensureProject(row.ProjectID.String)
-			if _, tracked := manilaQuotaDescs[row.Resource.String]; tracked {
-				if !validRecordedLimit(row.HardLimit) {
-					c.logger.Error("Invalid persisted Manila project limit; omitting affected scope")
-					scope.invalid = true
-					complete = false
-					continue
-				}
-				scope.limits[row.Resource.String] = row.HardLimit.Int32
-			}
+		if !row.ProjectID.Valid || row.ProjectID.String == "" {
+			skipped++
+			continue
+		}
+		scope := ensureProject(row.ProjectID.String)
+		if !row.Resource.Valid || row.Resource.String == "" {
+			skipped++
+		} else if manilaQuotaDescs[row.Resource.String] != nil && !scope.limits.record(row.Resource.String, row.HardLimit) {
+			skipped++
 		}
 	}
 	// A user-only project must be visible, but user overrides never determine
@@ -222,49 +264,47 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		}
 	}
 	for _, row := range usages {
-		if row.ProjectID.Valid && row.ProjectID.String != "" {
-			// This query excludes share-type accounting. Sum users here,
-			// treating each NULL component as zero, as the former SQL totals did.
-			scope := ensureProject(row.ProjectID.String)
-			usage := scope.usage[row.Resource.String]
-			if row.InUse.Valid {
-				usage.inUse += int64(row.InUse.Int32)
-			}
-			if row.Reserved.Valid {
-				usage.reserved += int64(row.Reserved.Int32)
-			}
-			scope.usage[row.Resource.String] = usage
+		if !row.ProjectID.Valid || row.ProjectID.String == "" {
+			skipped++
+			continue
+		}
+		// Project rows have no share-type scope. The two reads account for
+		// the same allocations independently.
+		scope := ensureProject(row.ProjectID.String)
+		if !row.Resource.Valid || row.Resource.String == "" {
+			skipped++
+		} else if manilaQuotaDescs[row.Resource.String] != nil && row.Resource.String != "per_share_gigabytes" &&
+			!scope.addUsage(row.Resource.String, row.InUse, row.Reserved) {
+			skipped++
 		}
 	}
 	for _, row := range typeLimits {
-		// A NULL joined name also represents a deleted/missing type. Omit
-		// these type scopes without failing the scrape; an empty valid name
-		// is still included. Project accounting is independent of this filter.
-		if row.ProjectID != "" && row.ShareTypeID != "" && row.ShareTypeName.Valid {
-			scope := ensureType(row.ProjectID, row.ShareTypeID, row.ShareTypeName.String)
-			if _, tracked := manilaShareTypeQuotaDescs[row.Resource]; tracked {
-				if !validRecordedLimit(row.HardLimit) {
-					c.logger.Error("Invalid persisted Manila share-type limit; omitting affected scope")
-					scope.invalid = true
-					complete = false
-					continue
-				}
-				scope.limits[row.Resource] = row.HardLimit.Int32
-			}
+		if row.ProjectID == "" || row.ShareTypeID == "" {
+			skipped++
+			continue
+		}
+		scope := ensureType(row.ProjectID, row.ShareTypeID, row.ShareTypeName)
+		if row.Resource == "" {
+			skipped++
+		} else if manilaShareTypeQuotaDescs[row.Resource] != nil && !scope.limits.record(row.Resource, row.HardLimit) {
+			skipped++
 		}
 	}
 	for _, row := range typeUsages {
-		if row.ProjectID.Valid && row.ProjectID.String != "" && row.ShareTypeID.Valid && row.ShareTypeID.String != "" && row.ShareTypeName.Valid {
-			scope := ensureType(row.ProjectID.String, row.ShareTypeID.String, row.ShareTypeName.String)
-			usage := scope.usage[row.Resource.String]
-			if row.InUse.Valid {
-				usage.inUse += int64(row.InUse.Int32)
-			}
-			if row.Reserved.Valid {
-				usage.reserved += int64(row.Reserved.Int32)
-			}
-			scope.usage[row.Resource.String] = usage
+		if !row.ProjectID.Valid || row.ProjectID.String == "" || !row.ShareTypeID.Valid || row.ShareTypeID.String == "" {
+			skipped++
+			continue
 		}
+		scope := ensureType(row.ProjectID.String, row.ShareTypeID.String, row.ShareTypeName)
+		if !row.Resource.Valid || row.Resource.String == "" {
+			skipped++
+		} else if manilaShareTypeQuotaDescs[row.Resource.String] != nil && !scope.addUsage(row.Resource.String, row.InUse, row.Reserved) {
+			skipped++
+		}
+	}
+	projectLimit := func(scope *quotaScope, resource string) sql.NullInt32 {
+		configured := sql.NullInt32{Int32: c.defaults[resource], Valid: true}
+		return scope.limits.resolve(resource, classLimits.resolve(resource, configured))
 	}
 	metadata := c.projectResolver.AllProjects()
 	for pid := range metadata {
@@ -287,17 +327,15 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		ids = append(ids, pid)
 	}
 	sort.Strings(ids)
+	emitted := false
 	for _, pid := range ids {
 		scope := projects[pid]
-		if scope.invalid {
-			continue
-		}
+		projectLabels := labels(pid)
 		for _, resource := range manilaQuotaResources {
-			limit := effectiveDefaults[resource.name]
-			if override, ok := scope.limits[resource.name]; ok {
-				limit = override
+			limit := projectLimit(scope, resource.name)
+			if emitQuota(ch, manilaQuotaDescs[resource.name], limit, scope.usage[resource.name], resource.limitOnly, strings.HasSuffix(resource.name, "gigabytes"), projectLabels) {
+				emitted = true
 			}
-			emitQuota(ch, manilaQuotaDescs[resource.name], limit, scope.usage[resource.name], resource.limitOnly, strings.HasSuffix(resource.name, "gigabytes"), labels(pid))
 		}
 	}
 	keys := make([]shareTypeKey, 0, len(types))
@@ -312,54 +350,50 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 	})
 	for _, key := range keys {
 		scope := types[key]
-		// Type limits inherit project limits, so an invalid parent suppresses
-		// its type scopes too, even when some resources have type overrides.
-		if scope.invalid || projects[key.projectID].invalid {
-			continue
-		}
 		typeLabels := append(labels(key.projectID), key.shareTypeID, scope.shareTypeName)
 		for _, resource := range manilaQuotaResources {
 			if !resource.shareType {
 				continue
 			}
-			limit := effectiveDefaults[resource.name]
-			if projectLimit, ok := projects[key.projectID].limits[resource.name]; ok {
-				limit = projectLimit
+			limit := scope.limits.resolve(resource.name, projectLimit(projects[key.projectID], resource.name))
+			if emitQuota(ch, manilaShareTypeQuotaDescs[resource.name], limit, scope.usage[resource.name], false, strings.HasSuffix(resource.name, "gigabytes"), typeLabels) {
+				emitted = true
 			}
-			if override, ok := scope.limits[resource.name]; ok {
-				limit = override
-			}
-			emitQuota(ch, manilaShareTypeQuotaDescs[resource.name], limit, scope.usage[resource.name], false, strings.HasSuffix(resource.name, "gigabytes"), typeLabels)
 		}
 	}
 	up := float64(1)
-	if !complete {
+	if skipped > 0 {
+		c.logger.Warn("Omitting invalid Manila quota data", "skipped_records", skipped)
+	}
+	if skipped > 0 && !emitted {
 		up = 0
 	}
+	ch <- prometheus.MustNewConstMetric(quotaSkippedRecordsDesc, prometheus.GaugeValue, float64(skipped))
 	ch <- prometheus.MustNewConstMetric(quotaUpDesc, prometheus.GaugeValue, up)
 }
 
-// Manila's API accepts numeric limits >= -1. Although old model comments
-// describe NULL as unlimited, the 2025.2 enforcement code compares limits
-// numerically without normalizing NULL. Fail instead of guessing its meaning.
-func validRecordedLimit(value sql.NullInt32) bool {
-	return value.Valid && value.Int32 >= -1
-}
-
-func emitQuota(ch chan<- prometheus.Metric, desc *prometheus.Desc, limit int32, usage quotaUsage, limitOnly, capacity bool, labels []string) {
+func emitQuota(ch chan<- prometheus.Metric, desc *prometheus.Desc, limit sql.NullInt32, usage quotaUsage, limitOnly, capacity bool, labels []string) bool {
 	factor := float64(1)
 	if capacity {
 		factor = 1 << 30
 	}
-	limitValue := float64(limit)
-	if limit != -1 {
-		limitValue *= factor
+	if limit.Valid {
+		limitValue := float64(limit.Int32)
+		if limit.Int32 != -1 {
+			limitValue *= factor
+		}
+		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, limitValue, append(labels, "limit")...)
 	}
-	ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, limitValue, append(labels, "limit")...)
-	if !limitOnly {
+	if limitOnly {
+		return limit.Valid
+	}
+	if !usage.inUseIncomplete {
 		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, float64(usage.inUse)*factor, append(labels, "in_use")...)
+	}
+	if !usage.reservedIncomplete {
 		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, float64(usage.reserved)*factor, append(labels, "reserved")...)
 	}
+	return limit.Valid || !usage.inUseIncomplete || !usage.reservedIncomplete
 }
 
 // Emit no quota data on failure. Raw driver messages can expose credentials.
