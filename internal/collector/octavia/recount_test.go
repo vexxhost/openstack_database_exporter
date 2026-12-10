@@ -43,14 +43,14 @@ func (r *controlledQuotaReader) GetUsage(ctx context.Context) ([]octaviadb.Quota
 	}
 }
 
-func recountCollector(r *controlledQuotaReader) *QuotasCollector {
+func recountCollector(r quotaReader) *QuotasCollector {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	c := NewQuotasCollector(nil, logger, project.NewResolver(logger, nil, 0), testDefaults(), 5*time.Minute)
 	c.quotas = r
 	return c
 }
 
-func recountRegistry(r *controlledQuotaReader) *prometheus.Registry {
+func recountRegistry(r quotaReader) *prometheus.Registry {
 	registry := prometheus.NewPedanticRegistry()
 	registry.MustRegister(recountCollector(r))
 	return registry
@@ -105,8 +105,8 @@ func TestRecountLifecycle(t *testing.T) {
 		require.Equal(t, partial, gather())
 		synctest.Wait()
 		require.EqualValues(t, 2, r.attempts.Load())
-		time.Sleep(time.Minute)
-		require.Equal(t, partial, gather()) // 120 seconds is still usable.
+		time.Sleep(2 * time.Minute)
+		require.Equal(t, partial, gather()) // 180 seconds is still usable.
 		time.Sleep(time.Nanosecond)
 		expired := map[string]float64{"up": 0, outcome: 1, timestamp: first, "idle/limit": 40, "new/limit": 40}
 		require.Equal(t, expired, gather())
@@ -141,6 +141,73 @@ func TestRecountLifecycle(t *testing.T) {
 		synctest.Wait()
 		require.EqualValues(t, 4, r.attempts.Load(), "no queued or periodic work")
 	})
+}
+
+const cadenceRecountLatency = 20 * time.Millisecond
+
+type cadenceQuotaReader struct {
+	scrape   int
+	attempts atomic.Int32
+}
+
+func (r *cadenceQuotaReader) GetAll(context.Context) ([]octaviadb.Quota, error) {
+	// Repeat the review's jitter sequence. At a 60-second cadence, the
+	// third scrape sees a snapshot aged 120 seconds and 5 milliseconds.
+	latencies := [...]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 30 * time.Millisecond}
+	time.Sleep(latencies[r.scrape%len(latencies)])
+	r.scrape++
+	return []octaviadb.Quota{{ProjectID: "p"}}, nil
+}
+
+func (r *cadenceQuotaReader) GetUsage(context.Context) ([]octaviadb.QuotaUsageGetAllRow, error) {
+	r.attempts.Add(1)
+	time.Sleep(cadenceRecountLatency)
+	return []octaviadb.QuotaUsageGetAllRow{
+		{ProjectID: sql.NullString{String: "p", Valid: true}, Resource: "member", InUse: 3},
+	}, nil
+}
+
+func TestRecountScrapeCadence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		interval time.Duration
+		usable   bool
+	}{
+		{"30s", 30 * time.Second, true},
+		{"60s", time.Minute, true},
+		{"5m", 5 * time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := &cadenceQuotaReader{}
+				reg := recountRegistry(r)
+				start := time.Now()
+				for scrape := range 41 {
+					time.Sleep(time.Until(start.Add(time.Duration(scrape) * tc.interval)))
+					metrics := gatherRecount(t, reg)
+					scrapedAt := time.Since(start)
+					time.Sleep(cadenceRecountLatency)
+					synctest.Wait()
+					require.EqualValues(t, 40, metrics["p/limit"], "scrape %d", scrape+1)
+					require.Contains(t, metrics, "up")
+					if scrape > 0 && tc.usable {
+						require.Contains(t, metrics, "p/in_use", "scrape %d (%s after start)", scrape+1, scrapedAt)
+						require.EqualValues(t, 3, metrics["p/in_use"])
+						require.EqualValues(t, 1, metrics["up"])
+					} else {
+						require.NotContains(t, metrics, "p/in_use")
+						require.Zero(t, metrics["up"])
+					}
+					if scrape > 0 {
+						require.EqualValues(t, 1, metrics["usage_recount_up"])
+					}
+					if !tc.usable {
+						require.EqualValues(t, scrape+1, r.attempts.Load(), "one recount per slow scrape")
+					}
+				}
+			})
+		})
+	}
 }
 
 func TestConcurrentRecountAdmission(t *testing.T) {
