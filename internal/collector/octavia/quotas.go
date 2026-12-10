@@ -48,7 +48,7 @@ var recountTimestampDesc = prometheus.NewDesc(
 )
 
 const recountCooldown = time.Minute
-const recountMaxAge = 2 * time.Minute
+const recountMaxAge = 3 * time.Minute
 
 // Maps in a completed result are immutable. A nil usage map denotes failure.
 type recountResult struct {

@@ -100,12 +100,17 @@ The triggering scrape uses the previously completed result without waiting for
 the new attempt. On startup, limits appear first. Usage appears
 on a later scrape after the first successful recount. Each collector waits at
 least 60 seconds after **completion** of any attempt before another scrape can
-start a recount. With 30-second scrapes, successful refreshes normally occur
+start a recount. The intended scrape interval is 60 seconds or less. At DEV1's
+observed interval of about 30 seconds, successful refreshes normally occur
 about every 90 seconds. Each exporter replica schedules its own recounts.
 A database statement can continue running after client cancellation.
 
 Usage is available while the latest completed recount succeeded and its age is
-at most 120 seconds. A failed refresh suppresses usage until recovery. Projects
+at most 180 seconds since completion. Slower or delayed scrapes can leave gaps
+in usage. With sufficiently long intervals, every scrape can trigger a recount
+despite the cooldown and every completed snapshot can expire before the next
+scrape uses it. Availability depends on query completion timing, scrape jitter
+and failures. A failed refresh suppresses usage until recovery. Projects
 known at admission or present in the result receive zero for resources absent
 from a complete count. Newly discovered projects receive limits until sampled.
 A disappeared project with previously counted resources can remain visible
