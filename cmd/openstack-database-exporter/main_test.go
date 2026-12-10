@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
+	"github.com/stretchr/testify/require"
 
 	"github.com/vexxhost/openstack_database_exporter/internal/collector"
 	itest "github.com/vexxhost/openstack_database_exporter/internal/testutil"
@@ -120,9 +121,8 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 	)
 
 	// Neutron: agents, router bindings, routers, floating IPs, networks, subnets, ports, security groups, quotas
-	now := time.Now().Format("2006-01-02 15:04:05")
 	itest.SeedSQL(t, neutronRes.DB,
-		fmt.Sprintf("INSERT INTO agents (id, agent_type, `binary`, topic, host, admin_state_up, created_at, started_at, heartbeat_timestamp, configurations) VALUES ('agent-001', 'L3 agent', 'neutron-l3-agent', 'l3_agent', 'ctrl-01', 1, '%s', '%s', '%s', '{}')", now, now, now),
+		"INSERT INTO agents (id, agent_type, `binary`, topic, host, admin_state_up, created_at, started_at, heartbeat_timestamp, configurations) VALUES ('agent-001', 'L3 agent', 'neutron-l3-agent', 'l3_agent', 'ctrl-01', 1, NOW(), NOW(), NOW(), '{}')",
 		`INSERT INTO ha_router_agent_port_bindings (port_id, router_id, l3_agent_id, state) VALUES
 		 ('port-001', 'router-001', 'agent-001', 'active')`,
 		`INSERT INTO standardattributes (id, resource_type, created_at) VALUES
@@ -163,19 +163,53 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 		 ('sub-sp01', 'pool-subnet', 'net-001', 4, '10.200.0.0/26', '10.200.0.1', 1, 'proj-001', 'sp-001', 11)`,
 	)
 
-	// Octavia: amphorae, load balancers, VIPs, pools (including soft-deleted resources that should be filtered out)
+	// Distinct counts catch swapped resource labels. Every child has an existing
+	// parent, including deleted rows; health monitors use distinct pools.
 	itest.SeedSQL(t, octaviaRes.DB,
-		`INSERT INTO amphora (id, compute_id, status, load_balancer_id, lb_network_ip, ha_ip, role, cert_expiration, cert_busy) VALUES
-		 ('amp-001', 'compute-001', 'READY', 'lb-001', '10.0.0.1', '10.0.0.2', 'MASTER', '2025-12-31 23:59:59', 0),
-		 ('amp-del', 'compute-del', 'DELETED', 'lb-del', '10.0.0.99', '10.0.0.98', 'MASTER', '2024-01-01 00:00:00', 0)`,
 		`INSERT INTO load_balancer (id, project_id, name, provisioning_status, operating_status, enabled, provider) VALUES
-		 ('lb-001', 'proj-abc', 'web-lb', 'ACTIVE', 'ONLINE', 1, 'octavia'),
-		 ('lb-del', 'proj-abc', 'deleted-lb', 'DELETED', 'OFFLINE', 0, 'octavia')`,
-		`INSERT INTO vip (load_balancer_id, ip_address) VALUES ('lb-001', '203.0.113.50')`,
-		`INSERT INTO pool (id, project_id, name, protocol, lb_algorithm, operating_status, enabled, load_balancer_id, provisioning_status) VALUES
-		 ('pool-001', 'proj-abc', 'http-pool', 'HTTP', 'ROUND_ROBIN', 'ONLINE', 1, 'lb-001', 'ACTIVE'),
-		 ('pool-del', 'proj-abc', 'deleted-pool', 'TCP', 'ROUND_ROBIN', 'OFFLINE', 0, 'lb-del', 'DELETED')`,
+ ('lb-001','proj-abc','web-lb','ACTIVE','ONLINE',1,'octavia'),
+ ('lb-del','proj-abc','deleted-lb','DELETED','OFFLINE',0,'octavia')`,
+		`INSERT INTO amphora (id, compute_id, status, load_balancer_id, lb_network_ip, ha_ip, role, cert_expiration, cert_busy) VALUES
+ ('amp-001', 'compute-001', 'READY', 'lb-001', '10.0.0.1', '10.0.0.2', 'MASTER', '2025-12-31 23:59:59', 0),
+ ('amp-del', 'compute-del', 'DELETED', 'lb-del', '10.0.0.99', '10.0.0.98', 'MASTER', '2024-01-01 00:00:00', 0)`,
+		`INSERT INTO vip (load_balancer_id, ip_address) VALUES ('lb-001','203.0.113.50')`,
+		`INSERT INTO quotas (project_id,load_balancer,listener,pool,member,health_monitor,l7policy,l7rule)
+ VALUES ('proj-abc',10,0,NULL,-1,30,60,70)`,
 	)
+	for i := 1; i <= 5; i++ {
+		itest.SeedSQL(t, octaviaRes.DB, fmt.Sprintf(`INSERT INTO pool (id,project_id,name,protocol,lb_algorithm,operating_status,enabled,load_balancer_id,provisioning_status)
+ VALUES ('pool-%d','proj-abc','pool-%d','HTTP','ROUND_ROBIN','ONLINE',1,'lb-001','ACTIVE')`, i, i))
+	}
+	itest.SeedSQL(t, octaviaRes.DB, `INSERT INTO pool (id,project_id,protocol,lb_algorithm,operating_status,enabled,load_balancer_id,provisioning_status)
+ VALUES ('pool-del','proj-abc','HTTP','ROUND_ROBIN','OFFLINE',0,'lb-del','DELETED')`)
+	for i := 1; i <= 2; i++ {
+		itest.SeedSQL(t, octaviaRes.DB, fmt.Sprintf(`INSERT INTO listener (id,project_id,protocol,protocol_port,load_balancer_id,provisioning_status)
+ VALUES ('listener-%d','proj-abc','HTTP',%d,'lb-001','ACTIVE')`, i, 80+i))
+	}
+	itest.SeedSQL(t, octaviaRes.DB, `INSERT INTO listener (id,project_id,protocol,protocol_port,load_balancer_id,provisioning_status)
+ VALUES ('listener-del','proj-abc','HTTP',80,'lb-del','DELETED')`)
+	for _, resource := range []struct {
+		table, parentTable, parentColumn string
+		count                            int
+	}{
+		{"member", "pool", "pool_id", 4},
+		{"health_monitor", "pool", "pool_id", 3},
+		{"l7policy", "listener", "listener_id", 6},
+		{"l7rule", "l7policy", "l7policy_id", 7},
+	} {
+		for i := 1; i <= resource.count; i++ {
+			parent := resource.parentTable + "-1"
+			if resource.table == "health_monitor" {
+				parent = fmt.Sprintf("pool-%d", i)
+			}
+			status := "ACTIVE"
+			if i == resource.count {
+				status = "ERROR"
+			} // Non-DELETED states still consume quota.
+			itest.SeedSQL(t, octaviaRes.DB, fmt.Sprintf("INSERT INTO %s (id,project_id,%s,provisioning_status) VALUES ('%s-%d','proj-abc','%s','%s')", resource.table, resource.parentColumn, resource.table, i, parent, status))
+		}
+		itest.SeedSQL(t, octaviaRes.DB, fmt.Sprintf("INSERT INTO %s (id,project_id,%s,provisioning_status) VALUES ('%s-del','proj-abc','%s-del','DELETED')", resource.table, resource.parentColumn, resource.table, resource.parentTable))
+	}
 
 	// Placement: resource providers, classes, inventories, allocations, projects, users, consumers
 	itest.SeedSQL(t, placementRes.DB,
@@ -373,12 +407,60 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 	assertMetricExists(t, families, "openstack_neutron_subnets_total")
 	assertMetricExists(t, families, "openstack_neutron_subnets_free")
 	assertMetricExists(t, families, "openstack_neutron_subnets_used")
-	assertMetricExists(t, families, "openstack_neutron_quota_network")
+	assertGaugeValue(t, families, "openstack_neutron_quota_up", 1)
+	assertGaugeValue(t, families, "openstack_neutron_quota_skipped_records", 0)
+	for _, resource := range []string{"floatingip", "network", "port", "rbac_policy", "router", "security_group", "security_group_rule", "subnet", "subnetpool"} {
+		assertQuotaValue(t, families, "openstack_neutron_quota_"+resource, "proj-001", "reserved", 0)
+	}
+	assertQuotaValue(t, families, "openstack_neutron_quota_network", "proj-001", "limit", 200)
+	assertQuotaValue(t, families, "openstack_neutron_quota_network", "proj-001", "used", 2)
 
 	// Octavia
+	var sampled map[string]*dto.MetricFamily
+	assertGaugeValue(t, families, "openstack_loadbalancer_quota_up", 0)
+	const outcome = "openstack_loadbalancer_quota_usage_recount_up"
+	const timestamp = "openstack_loadbalancer_quota_usage_recount_last_success_timestamp_seconds"
+	require.NotContains(t, families, outcome)
+	require.NotContains(t, families, timestamp)
+	pollCtx, cancelPoll := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelPoll()
+	for {
+		sampled = scrapeAndParseContext(t, pollCtx, ts.URL)
+		if sampled[outcome] != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	assertGaugeValue(t, sampled, outcome, 1)
+	require.Contains(t, sampled, timestamp)
+	require.Positive(t, sampled[timestamp].Metric[0].GetGauge().GetValue())
+	assertGaugeValue(t, sampled, "openstack_loadbalancer_quota_up", 1)
+	for _, quota := range []struct {
+		resource     string
+		usage, limit float64
+	}{
+		{"loadbalancer", 1, 10}, {"listener", 2, 0}, {"pool", 5, -1}, {"member", 4, -1},
+		{"healthmonitor", 3, 30}, {"l7policy", 6, 60}, {"l7rule", 7, 70},
+	} {
+		name := "openstack_loadbalancer_quota_" + quota.resource
+		assertQuotaValue(t, families, name, "proj-abc", "limit", quota.limit)
+		assertQuotaValue(t, families, name, "proj-001", "limit", -1)
+		for _, m := range families[name].GetMetric() {
+			for _, l := range m.Label {
+				if l.GetName() == "type" {
+					require.Equal(t, "limit", l.GetValue())
+				}
+			}
+		}
+		assertQuotaValue(t, sampled, name, "proj-abc", "in_use", quota.usage)
+		assertQuotaValue(t, sampled, name, "proj-abc", "limit", quota.limit)
+		// The Keystone project is idle in Octavia and has upstream defaults.
+		assertQuotaValue(t, sampled, name, "proj-001", "in_use", 0)
+		assertQuotaValue(t, sampled, name, "proj-001", "limit", -1)
+	}
 	assertGaugeValue(t, families, "openstack_loadbalancer_total_amphorae", 1)
 	assertGaugeValue(t, families, "openstack_loadbalancer_total_loadbalancers", 1)
-	assertGaugeValue(t, families, "openstack_loadbalancer_total_pools", 1)
+	assertGaugeValue(t, families, "openstack_loadbalancer_total_pools", 5)
 	assertMetricExists(t, families, "openstack_loadbalancer_amphora_status")
 	assertMetricExists(t, families, "openstack_loadbalancer_loadbalancer_status")
 	assertMetricExists(t, families, "openstack_loadbalancer_pool_status")
@@ -732,7 +814,14 @@ func TestIntegration_E2E_DBDownResilience(t *testing.T) {
 // scrapeAndParse performs a GET on the given URL and returns parsed metric families.
 func scrapeAndParse(t *testing.T, url string) map[string]*dto.MetricFamily {
 	t.Helper()
-	resp, err := http.Get(url)
+	return scrapeAndParseContext(t, context.Background(), url)
+}
+
+func scrapeAndParseContext(t *testing.T, ctx context.Context, url string) map[string]*dto.MetricFamily {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("scrape failed: %v", err)
 	}
@@ -804,4 +893,127 @@ func assertGaugeValue(t *testing.T, families map[string]*dto.MetricFamily, name 
 		}
 		t.Errorf("metric %s: expected value %v, got %v", name, expected, actual)
 	}
+}
+
+// Match the project and measurement so another project's value cannot pass.
+func assertQuotaValue(t *testing.T, families map[string]*dto.MetricFamily, name, projectID, kind string, expected float64) {
+	t.Helper()
+	family, ok := families[name]
+	if !ok {
+		t.Errorf("missing metric %s", name)
+		return
+	}
+	matches := 0
+	for _, metric := range family.Metric {
+		labels := map[string]string{}
+		for _, label := range metric.Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		if labels["tenant_id"] == projectID && labels["type"] == kind {
+			matches++
+			if metric.Gauge == nil || metric.GetGauge().GetValue() != expected {
+				t.Errorf("%s project=%s type=%s: got %v, want %v", name, projectID, kind, metric.GetGauge(), expected)
+			}
+		}
+	}
+	if matches != 1 {
+		t.Errorf("%s project=%s type=%s: got %d samples, want 1", name, projectID, kind, matches)
+	}
+}
+
+// Exercise raw reservation accounting through the production registry and HTTP
+// handler. Expirations use the database clock, with a wide deterministic margin.
+func TestIntegration_E2E_NeutronReservations(t *testing.T) {
+	itest.SkipIfNoDocker(t)
+	res := itest.NewMySQLContainerWithURL(t, "neutron-reservations", "../../sql/neutron/schema.sql")
+	resources := []string{"floatingip", "network", "port", "rbac_policy", "router", "security_group", "security_group_rule", "subnet", "subnetpool"}
+	itest.SeedSQL(t, res.DB,
+		`INSERT INTO networks (id,project_id,status,standard_attr_id) VALUES ('usage','usage-only','ACTIVE',1)`,
+		`INSERT INTO reservations (id,project_id,expiration) VALUES
+		 ('active-a','reservation-only',UTC_TIMESTAMP() + INTERVAL 1 HOUR),
+		 ('active-b','reservation-only',UTC_TIMESTAMP() + INTERVAL 2 HOUR),
+		 ('expired','reservation-only',UTC_TIMESTAMP() - INTERVAL 1 HOUR),
+		 ('expired-owner','expired-only',UTC_TIMESTAMP() - INTERVAL 1 HOUR),
+		 ('no-expiration','null-expiration-only',NULL),
+		 ('system','',UTC_TIMESTAMP() + INTERVAL 1 HOUR)`,
+		`INSERT INTO resourcedeltas (resource,reservation_id,amount) VALUES
+		 ('port','expired-owner',101),('port','no-expiration',103),('port','system',NULL)`,
+	)
+	for i, resource := range resources {
+		_, err := res.DB.Exec(`INSERT INTO resourcedeltas (resource,reservation_id,amount) VALUES (?, 'active-a', ?),(?, 'active-b', ?),(?, 'expired', 100)`, resource, i+1, resource, i+2, resource)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := collector.NewRegistry(collector.Config{NeutronDatabaseURL: res.URL}, promslog.New(&promslog.Config{}))
+	ts := httptest.NewServer(promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	defer ts.Close()
+	for range 2 {
+		families := scrapeAndParse(t, ts.URL)
+		assertGaugeValue(t, families, "openstack_neutron_up", 1)
+		assertGaugeValue(t, families, "openstack_neutron_quota_up", 1)
+		assertGaugeValue(t, families, "openstack_neutron_quota_skipped_records", 0)
+		assertGaugeValue(t, families, "openstack_neutron_networks", 1)
+		for i, resource := range resources {
+			name := "openstack_neutron_quota_" + resource
+			family := families[name]
+			if family == nil {
+				t.Fatalf("missing %s", name)
+			}
+			if family.GetType() != dto.MetricType_GAUGE || family.GetHelp() != "quota_"+resource || len(family.Metric) != 6 {
+				t.Fatalf("unexpected family contract: %s", family)
+			}
+			assertQuotaValue(t, families, name, "reservation-only", "reserved", float64(2*i+3))
+			assertQuotaValue(t, families, name, "reservation-only", "used", 0)
+			used := float64(0)
+			if resource == "network" {
+				used = 1
+			}
+			assertQuotaValue(t, families, name, "usage-only", "used", used)
+			assertQuotaValue(t, families, name, "usage-only", "reserved", 0)
+			for _, metric := range family.Metric {
+				labels := map[string]string{}
+				for _, label := range metric.Label {
+					labels[label.GetName()] = label.GetValue()
+				}
+				if len(labels) != 4 || labels["tenant"] != labels["tenant_id"] || labels["domain_id"] != "" || (labels["tenant_id"] != "reservation-only" && labels["tenant_id"] != "usage-only") {
+					t.Fatalf("unexpected identity labels: %v", labels)
+				}
+			}
+		}
+	}
+
+	// A later valid delta must not repair an earlier NULL or negative delta.
+	itest.SeedSQL(t, res.DB,
+		`INSERT INTO reservations VALUES ('bad-a','reservation-only',UTC_TIMESTAMP() + INTERVAL 1 HOUR),('bad-b','reservation-only',UTC_TIMESTAMP() + INTERVAL 1 HOUR)`,
+		`INSERT INTO resourcedeltas VALUES ('port','bad-a',-1),('port','bad-b',NULL)`,
+	)
+	families := scrapeAndParse(t, ts.URL)
+	assertGaugeValue(t, families, "openstack_neutron_quota_up", 1)
+	assertGaugeValue(t, families, "openstack_neutron_quota_skipped_records", 2)
+	for _, metric := range families["openstack_neutron_quota_port"].Metric {
+		for _, label := range metric.Label {
+			if label.GetName() == "tenant_id" && label.GetValue() == "reservation-only" {
+				t.Fatal("poisoned port scope was emitted")
+			}
+		}
+	}
+	assertQuotaValue(t, families, "openstack_neutron_quota_network", "reservation-only", "reserved", 5)
+
+	// A failed required reservation read cannot become reserved=0, and the
+	// inventory and HTTP endpoint must remain available.
+	itest.SeedSQL(t, res.DB, `RENAME TABLE reservations TO unavailable_reservations`)
+	families = scrapeAndParse(t, ts.URL)
+	assertGaugeValue(t, families, "openstack_neutron_quota_up", 0)
+	assertGaugeValue(t, families, "openstack_neutron_networks", 1)
+	assertGaugeValue(t, families, "openstack_neutron_up", 1)
+	for name := range families {
+		if strings.HasPrefix(name, "openstack_neutron_quota_") && name != "openstack_neutron_quota_up" {
+			t.Errorf("failed quota read emitted %s", name)
+		}
+	}
+	itest.SeedSQL(t, res.DB, `RENAME TABLE unavailable_reservations TO reservations`, `DELETE FROM resourcedeltas WHERE reservation_id IN ('bad-a','bad-b')`)
+	families = scrapeAndParse(t, ts.URL)
+	assertGaugeValue(t, families, "openstack_neutron_quota_skipped_records", 0)
+	assertQuotaValue(t, families, "openstack_neutron_quota_port", "reservation-only", "reserved", 7)
 }
