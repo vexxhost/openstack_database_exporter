@@ -49,14 +49,26 @@ func NewLimitsCollector(logger *slog.Logger, novaDB *nova.Queries, novaAPIDB *no
 				nil,
 			),
 			"limits_memory_max": prometheus.NewDesc(
+				prometheus.BuildFQName(Namespace, Subsystem, "limits_memory_max"),
+				"limits_memory_max",
+				[]string{"domain_id", "tenant", "tenant_id"},
+				nil,
+			),
+			"limits_memory_max_bytes": prometheus.NewDesc(
 				prometheus.BuildFQName(Namespace, Subsystem, "limits_memory_max_bytes"),
 				"Memory max in bytes (source MiB multiplied by 2^20); -1 means unlimited only for limits.",
 				[]string{"domain_id", "tenant", "tenant_id"},
 				nil,
 			),
 			"limits_memory_used": prometheus.NewDesc(
+				prometheus.BuildFQName(Namespace, Subsystem, "limits_memory_used"),
+				"limits_memory_used",
+				[]string{"domain_id", "tenant", "tenant_id"},
+				nil,
+			),
+			"limits_memory_used_bytes": prometheus.NewDesc(
 				prometheus.BuildFQName(Namespace, Subsystem, "limits_memory_used_bytes"),
-				"Memory used in bytes (source MiB multiplied by 2^20); -1 means unlimited only for limits.",
+				"Memory used in bytes from Placement allocations.",
 				[]string{"domain_id", "tenant", "tenant_id"},
 				nil,
 			),
@@ -209,9 +221,7 @@ func (c *LimitsCollector) collectLimitsMetrics(ch chan<- prometheus.Metric) erro
 			memoryMax = limitsByProject[projectID]["ram"]
 		}
 
-		if memoryMax != -1 {
-			memoryMax *= 1 << 20
-		}
+		memoryUsed := memoryUsedByProject[projectID]
 		ch <- prometheus.MustNewConstMetric(
 			c.limitsMetrics["limits_memory_max"],
 			prometheus.GaugeValue,
@@ -221,7 +231,22 @@ func (c *LimitsCollector) collectLimitsMetrics(ch chan<- prometheus.Metric) erro
 		ch <- prometheus.MustNewConstMetric(
 			c.limitsMetrics["limits_memory_used"],
 			prometheus.GaugeValue,
-			memoryUsedByProject[projectID]*(1<<20),
+			memoryUsed,
+			domainID, tenantName, projectID,
+		)
+		if memoryMax != -1 {
+			memoryMax *= 1 << 20
+		}
+		ch <- prometheus.MustNewConstMetric(
+			c.limitsMetrics["limits_memory_max_bytes"],
+			prometheus.GaugeValue,
+			memoryMax,
+			domainID, tenantName, projectID,
+		)
+		ch <- prometheus.MustNewConstMetric(
+			c.limitsMetrics["limits_memory_used_bytes"],
+			prometheus.GaugeValue,
+			memoryUsed*(1<<20),
 			domainID, tenantName, projectID,
 		)
 

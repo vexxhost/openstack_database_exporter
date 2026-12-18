@@ -31,20 +31,18 @@ go build ./cmd/openstack-database-exporter
 Integration tests load embedded fixtures from the pinned openstackdb module.
 Database URLs and exporter configuration remain the same.
 
-## Breaking Nova capacity metric migration
+## Nova capacity metric migration
 
-Nova RAM, memory limits and server root-disk capacity gauges now use bytes.
-Old names are removed, with no parallel legacy families. Labels, quota
-calculations, defaults and scrape failure behavior are unchanged. The `ram`
-resource key remains in its original OpenStack units; only emitted capacities
-change.
+Nova emits both the deprecated legacy gauges and their preferred bytes
+replacements during the transition. The intended transition period is one
+upstream release. Actual removal timing is subject to VEXXHOST's release strategy.
 
-| Old metric name | New metric name | Source → bytes |
-| --- | --- | --- |
-| `openstack_nova_quota_ram` | `openstack_nova_quota_ram_bytes` | MiB × 2^20 |
-| `openstack_nova_limits_memory_max` | `openstack_nova_limits_memory_max_bytes` | MiB × 2^20 |
-| `openstack_nova_limits_memory_used` | `openstack_nova_limits_memory_used_bytes` | MiB × 2^20 |
-| `openstack_nova_server_local_gb` | `openstack_nova_server_local_bytes` | GiB × 2^30 |
+| Deprecated metric | Legacy unit | Preferred metric | New unit |
+| --- | --- | --- | --- |
+| `openstack_nova_quota_ram` | MiB | `openstack_nova_quota_ram_bytes` | bytes |
+| `openstack_nova_limits_memory_max` | MiB | `openstack_nova_limits_memory_max_bytes` | bytes |
+| `openstack_nova_limits_memory_used` | MiB | `openstack_nova_limits_memory_used_bytes` | bytes |
+| `openstack_nova_server_local_gb` | GiB | `openstack_nova_server_local_bytes` | bytes |
 
 Nova RAM and memory capacities are MiB × 1048576 (2^20). Only quota and memory
 limits preserve `-1` as unlimited. Zero remains zero; signed usage, including

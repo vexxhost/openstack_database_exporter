@@ -4,6 +4,7 @@ package nova
 
 import (
 	"database/sql"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -39,7 +40,7 @@ openstack_nova_total_vms 0
 # HELP openstack_nova_availability_zones availability_zones
 # TYPE openstack_nova_availability_zones gauge
 openstack_nova_availability_zones 0
-`), "openstack_nova_total_vms", "openstack_nova_availability_zones")
+`), "openstack_nova_total_vms", "openstack_nova_availability_zones", "openstack_nova_server_local_gb", "openstack_nova_server_local_bytes")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -81,6 +82,23 @@ openstack_nova_total_vms 5
 `), "openstack_nova_total_vms")
 		if err != nil {
 			t.Fatalf("unexpected total_vms error: %v", err)
+		}
+
+		for _, disk := range []struct {
+			name, help string
+			value      int64
+		}{
+			{"openstack_nova_server_local_gb", "server_local_gb", 20},
+			{"openstack_nova_server_local_bytes", "Server root disk capacity in bytes (source root_gb in GiB multiplied by 2^30).", 20 * (1 << 30)},
+		} {
+			var expected strings.Builder
+			fmt.Fprintf(&expected, "# HELP %s %s\n# TYPE %s gauge\n", disk.name, disk.help, disk.name)
+			for _, state := range []string{"active", "stopped", "build", "resize", "error"} {
+				fmt.Fprintf(&expected, "%s{id=\"uuid-%s\",name=\"srv-%s\",tenant_id=\"proj-1\"} %d\n", disk.name, state, state, disk.value)
+			}
+			if err := testutil.CollectAndCompare(wrapper, strings.NewReader(expected.String()), disk.name); err != nil {
+				t.Errorf("%s: %v", disk.name, err)
+			}
 		}
 
 		// Gather all metrics and check status labels

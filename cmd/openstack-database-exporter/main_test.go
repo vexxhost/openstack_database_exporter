@@ -388,21 +388,15 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 	assertMetricExists(t, families, "openstack_nova_memory_used_bytes")
 	assertMetricExists(t, families, "openstack_nova_quota_cores")
 	assertMetricExists(t, families, "openstack_nova_limits_vcpus_max")
-	for _, name := range []string{
-		"openstack_nova_quota_ram",
-		"openstack_nova_limits_memory_max",
-		"openstack_nova_limits_memory_used",
-		"openstack_nova_server_local_gb",
-	} {
-		if _, ok := families[name]; ok {
-			t.Errorf("replaced capacity metric %s is still emitted", name)
-		}
-	}
 	for _, capacity := range []struct {
 		name  string
 		label string
 		want  map[string]float64
 	}{
+		{"openstack_nova_quota_ram", "type", map[string]float64{"limit": 102400, "in_use": 8192, "reserved": 0}},
+		{"openstack_nova_limits_memory_max", "", map[string]float64{"": 102400}},
+		{"openstack_nova_limits_memory_used", "", map[string]float64{"": 8192}},
+		{"openstack_nova_server_local_gb", "id", map[string]float64{"inst-001": 20, "inst-002": 40}},
 		{"openstack_nova_quota_ram_bytes", "type", map[string]float64{"limit": 102400 * (1 << 20), "in_use": 8192 * (1 << 20), "reserved": 0}},
 		{"openstack_nova_limits_memory_max_bytes", "", map[string]float64{"": 102400 * (1 << 20)}},
 		{"openstack_nova_limits_memory_used_bytes", "", map[string]float64{"": 8192 * (1 << 20)}},
@@ -413,6 +407,7 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 		if mf.GetType() != dto.MetricType_GAUGE || len(mf.GetMetric()) != len(capacity.want) {
 			t.Errorf("%s: expected gauge with %d samples, got %v", capacity.name, len(capacity.want), mf)
 		}
+		seen := map[string]bool{}
 		for _, m := range mf.GetMetric() {
 			key := ""
 			for _, label := range m.GetLabel() {
@@ -420,9 +415,15 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 					key = label.GetValue()
 				}
 			}
+			seen[key] = true
 			want, ok := capacity.want[key]
 			if !ok || m.GetGauge() == nil || m.GetGauge().GetValue() != want {
 				t.Errorf("%s{%s=%q}: expected %v, got %v", capacity.name, capacity.label, key, want, m)
+			}
+		}
+		for key := range capacity.want {
+			if !seen[key] {
+				t.Errorf("%s: missing sample for %s=%q", capacity.name, capacity.label, key)
 			}
 		}
 	}

@@ -89,6 +89,13 @@ func NewQuotasCollector(logger *slog.Logger, novaDB *nova.Queries, novaAPIDB *no
 				nil,
 			),
 			"quota_ram": prometheus.NewDesc(
+				prometheus.BuildFQName(Namespace, Subsystem, "quota_ram"),
+				"quota_ram",
+				[]string{"domain_id", "tenant", "type"},
+				nil,
+			),
+			// Keep this key outside the quota_<resource> lookup.
+			"ram_bytes": prometheus.NewDesc(
 				prometheus.BuildFQName(Namespace, Subsystem, "quota_ram_bytes"),
 				"RAM quota in bytes (source MiB multiplied by 2^20); -1 means unlimited only for limits.",
 				[]string{"domain_id", "tenant", "type"},
@@ -263,18 +270,20 @@ func (c *QuotasCollector) collectQuotaMetrics(ch chan<- prometheus.Metric) error
 			// Reserved is always 0 (placement doesn't track reservations this way)
 			reserved := float64(0)
 
-			if quotaType == "ram" {
-				usage *= 1 << 20
-				reserved *= 1 << 20
-				if limit != -1 {
-					limit *= 1 << 20
-				}
-			}
-
 			// Emit the three metrics (in_use, limit, reserved) for each quota type
 			metricName := "quota_" + quotaType
 			if desc, exists := c.quotaMetrics[metricName]; exists {
 				ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, usage, domainID, tenantName, "in_use")
+				ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, limit, domainID, tenantName, "limit")
+				ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, reserved, domainID, tenantName, "reserved")
+			}
+
+			if quotaType == "ram" {
+				desc := c.quotaMetrics["ram_bytes"]
+				if limit != -1 {
+					limit *= 1 << 20
+				}
+				ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, usage*(1<<20), domainID, tenantName, "in_use")
 				ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, limit, domainID, tenantName, "limit")
 				ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, reserved, domainID, tenantName, "reserved")
 			}

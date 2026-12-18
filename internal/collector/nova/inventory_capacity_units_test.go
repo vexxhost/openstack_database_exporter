@@ -38,14 +38,19 @@ func TestInventoryCapacityBytes(t *testing.T) {
 			for _, f := range families {
 				name := f.GetName()
 				seen[name] = true
-				require.NotEqual(t, "openstack_nova_server_local_gb", name)
-				if name == "openstack_nova_server_local_bytes" {
+				if name == "openstack_nova_server_local_bytes" || name == "openstack_nova_server_local_gb" {
+					help := "server_local_gb"
+					want := float64(raw)
+					if name == "openstack_nova_server_local_bytes" {
+						help = "Server root disk capacity in bytes (source root_gb in GiB multiplied by 2^30)."
+						want *= 1 << 30
+					}
 					require.Len(t, f.Metric, 1)
-					require.Equal(t, "Server root disk capacity in bytes (source root_gb in GiB multiplied by 2^30).", f.GetHelp())
+					require.Equal(t, help, f.GetHelp())
 					require.Equal(t, dto.MetricType_GAUGE, f.GetType())
 					m := f.Metric[0]
 					require.NotNil(t, m.Gauge)
-					require.Equal(t, float64(raw)*(1<<30), m.GetGauge().GetValue())
+					require.Equal(t, want, m.GetGauge().GetValue())
 					labels := map[string]string{}
 					for _, l := range m.Label {
 						labels[l.GetName()] = l.GetValue()
@@ -60,6 +65,7 @@ func TestInventoryCapacityBytes(t *testing.T) {
 				}
 			}
 			require.True(t, seen["openstack_nova_server_local_bytes"])
+			require.True(t, seen["openstack_nova_server_local_gb"])
 			require.True(t, seen["openstack_nova_server_status"])
 			require.True(t, seen["openstack_nova_total_vms"])
 			require.NoError(t, mock.ExpectationsWereMet())
