@@ -47,11 +47,12 @@ these metrics do not guarantee that Octavia will accept another creation.
 Before enabling quota alerts, compare representative per-project counts with
 the service API, the cached accounting values and effective service defaults
 on a representative database snapshot. Investigate persistent differences rather
-than assuming they will resolve. Use `openstack_loadbalancer_quota_up == 1` for rules
-that require complete coverage. Gating limit-only rules on this gauge hides
-valid limits during recount failures or while a new project awaits sampling.
-For utilization ratios, filter limits with `limit > 0`: `-1` represents unlimited and `0` prohibits allocation.
-Zero-limit violations need a separate `in_use > 0` check.
+than assuming they will resolve. With `openstack_loadbalancer_quota_up == 1`,
+limits-based rules can evaluate current limits even while usage is unavailable.
+Evaluate utilization only where matching `type="in_use"` and `type="limit"`
+series are present and the limit is positive. A limit of `-1` represents
+unlimited and `0` prohibits allocation. Zero-limit violations need a separate
+`in_use > 0` check. Treat missing usage as unavailable.
 
 Configure `--octavia.database-url` / `OCTAVIA_DATABASE_URL` and, for project names,
 domains and idle projects, `--keystone.database-url` / `KEYSTONE_DATABASE_URL`.
@@ -67,7 +68,8 @@ Octavia configuration defaults are not stored in its database. The optional
 it assumes Octavia 2025.2 upstream unlimited (`-1`) defaults for every resource.
 If service defaults are customized, generate this file from the same values
 that render `octavia.conf` and update both together to avoid configuration drift.
-Only the Octavia section is read; unrelated service sections are ignored:
+The file uses JSON and may be shared with other services. Octavia reads its
+own section and uses the built-in unlimited defaults if that section is absent.
 
 ```json
 {
@@ -87,8 +89,8 @@ Map `loadbalancer` and `healthmonitor` to service settings
 `default_load_balancer_quota` and `default_health_monitor_quota`; the other five
 map to `default_<resource>_quota`. An explicit project value always wins over
 the configured default; a NULL or missing override uses that default. Zero
-and `-1` are preserved. An explicitly supplied unreadable, malformed or
-incomplete file fails startup with a configuration error when Octavia is enabled.
+and `-1` are preserved. An unreadable or malformed file fails startup when
+Octavia is enabled. A supplied Octavia section must contain all seven defaults.
 When Octavia is disabled, the file is ignored. Unknown Octavia resource names,
 NULLs, fractions, overflow and values below `-1` are rejected.
 Programmatic `collector.Config` callers may omit `OctaviaQuotaDefaults` (nil)
@@ -120,12 +122,14 @@ The following gauges have no exporter-added labels.
 
 | Gauge | Meaning |
 | --- | --- |
-| `openstack_loadbalancer_quota_up` | 1 when limits succeeded and usable counts cover every current project, including a successful empty view. A value of 0 can accompany valid limits and usage for covered projects. |
+| `openstack_loadbalancer_quota_up` | 1 when quota limits collection succeeded, including a successful empty result, and 0 on a fatal quota collection error. Usage availability is independent of this gauge. |
 | `openstack_loadbalancer_quota_usage_recount_up` | Outcome of the latest completed recount (1 for success, 0 for failure). Absent until the first completion. |
 | `openstack_loadbalancer_quota_usage_recount_last_success_timestamp_seconds` | Unix time of the last successful completion. Absent until first success and retained across failures and expiry until restart. |
 
-To check the latest outcome, use `openstack_loadbalancer_quota_usage_recount_up == 0`.
-For age in seconds, use
+To detect a failed attempt, use `openstack_loadbalancer_quota_usage_recount_up == 0`.
+Even when the latest completed attempt succeeded, usage can expire or lack
+coverage for newly discovered projects. For the age of the last successful
+recount in seconds, use
 `time() - openstack_loadbalancer_quota_usage_recount_last_success_timestamp_seconds`.
 
 Failed limits collection omits quota resource samples and retains known recount
