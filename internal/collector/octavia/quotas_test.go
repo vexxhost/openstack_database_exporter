@@ -42,14 +42,18 @@ func waitForRecount(t *testing.T, c *QuotasCollector) {
 	}, 4*time.Second, time.Millisecond)
 }
 
-func gatherCold(t *testing.T, registry *prometheus.Registry, c *QuotasCollector) {
+func gatherCold(t *testing.T, registry *prometheus.Registry, c *QuotasCollector) int {
 	t.Helper()
 	families, err := registry.Gather()
 	require.NoError(t, err)
+	var upFound bool
 	for _, family := range families {
 		require.NotContains(t, family.GetName(), "usage_recount")
 		if family.GetName() == "openstack_loadbalancer_quota_up" {
-			require.EqualValues(t, 0, family.Metric[0].GetGauge().GetValue())
+			require.Len(t, family.Metric, 1)
+			require.Empty(t, family.Metric[0].GetLabel())
+			require.EqualValues(t, 1, family.Metric[0].GetGauge().GetValue())
+			upFound = true
 			continue
 		}
 		for _, m := range family.Metric {
@@ -60,7 +64,9 @@ func gatherCold(t *testing.T, registry *prometheus.Registry, c *QuotasCollector)
 			}
 		}
 	}
+	require.True(t, upFound, "cold scrape must report healthy limits")
 	waitForRecount(t, c)
+	return len(families)
 }
 
 func TestQuotasCollector(t *testing.T) {
@@ -260,7 +266,13 @@ func TestQuotasCollectorFailures(t *testing.T) {
 			require.Contains(t, response.Body.String(), "openstack_loadbalancer_total_loadbalancers 1\n")
 			require.Contains(t, response.Body.String(), `openstack_loadbalancer_loadbalancer_status{id="lb-1",name="web-lb",operating_status="ONLINE",project_id="p1",provider="octavia",provisioning_status="ACTIVE",vip_address="203.0.113.50"} 0`)
 
-			require.Contains(t, response.Body.String(), "openstack_loadbalancer_quota_up 0\n")
+			if operation == "query usage" {
+				require.Contains(t, response.Body.String(), "openstack_loadbalancer_quota_up 1\n")
+			} else {
+				require.Contains(t, response.Body.String(), "openstack_loadbalancer_quota_up 0\n")
+			}
+			require.NotContains(t, response.Body.String(), "openstack_loadbalancer_quota_usage_recount_")
+			require.NotContains(t, response.Body.String(), `type="in_use"`)
 			for _, resource := range octaviaQuotaResources {
 				if scenario == "usage query" {
 					require.Contains(t, response.Body.String(), "openstack_loadbalancer_quota_"+resource.metric+`{domain_id="",tenant="p1",tenant_id="p1",type="limit"} 1`)
@@ -373,13 +385,22 @@ func TestQuotasCollectorEmpty(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	collector := NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), testDefaults())
 	registry.MustRegister(collector)
-	gatherCold(t, registry, collector)
+	require.Equal(t, 1, gatherCold(t, registry, collector))
 	mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaGetAll)).WillReturnRows(sqlmock.NewRows(limitColumns))
 	families, err := registry.Gather()
 	require.NoError(t, err)
-	require.Len(t, families, 3)
-	require.Equal(t, "openstack_loadbalancer_quota_up", families[0].GetName())
-	require.Equal(t, float64(1), families[0].Metric[0].GetGauge().GetValue())
+	want := map[string]float64{
+		"openstack_loadbalancer_quota_up":                                           1,
+		"openstack_loadbalancer_quota_usage_recount_up":                             1,
+		"openstack_loadbalancer_quota_usage_recount_last_success_timestamp_seconds": float64(collector.result.lastSuccess.UnixNano()) / 1e9,
+	}
+	require.Len(t, families, len(want))
+	for _, family := range families {
+		require.Contains(t, want, family.GetName())
+		require.Len(t, family.Metric, 1)
+		require.Empty(t, family.Metric[0].GetLabel())
+		require.Equal(t, want[family.GetName()], family.Metric[0].GetGauge().GetValue())
+	}
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -422,12 +443,17 @@ func TestQuotasCollectorUnknownResourceAndTimeout(t *testing.T) {
 			for _, family := range families {
 				require.Len(t, family.Metric, 1)
 				m := family.Metric[0]
-				if strings.HasSuffix(family.GetName(), "_up") {
+				switch family.GetName() {
+				case "openstack_loadbalancer_quota_up":
+					require.Empty(t, m.GetLabel())
+					require.EqualValues(t, 1, m.GetGauge().GetValue())
+				case "openstack_loadbalancer_quota_usage_recount_up":
+					require.Empty(t, m.GetLabel())
 					require.EqualValues(t, 0, m.GetGauge().GetValue())
-					continue
+				default:
+					require.EqualValues(t, 1, m.GetGauge().GetValue())
+					require.Equal(t, "limit", m.Label[3].GetValue())
 				}
-				require.EqualValues(t, 1, m.GetGauge().GetValue())
-				require.Equal(t, "limit", m.Label[3].GetValue())
 			}
 			require.Contains(t, logs.String(), "Failed to collect octavia quotas")
 			require.NotContains(t, logs.String(), "secret")

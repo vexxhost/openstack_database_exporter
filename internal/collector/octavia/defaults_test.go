@@ -18,10 +18,15 @@ func TestLoadQuotaDefaults(t *testing.T) {
 	for name, content := range map[string]string{
 		"valid zero and unlimited": string(body),
 		"unrelated services":       string(body[:len(body)-1]) + `,"nova":{"other":"settings"},"neutron":[1,2]}`,
-		"incomplete":               `{"octavia":{"loadbalancer":0}}`,
+		"partially populated":      `{"octavia":{"loadbalancer":0}}`,
+		"empty section":            `{"octavia":{}}`,
+		"null section":             `{"octavia":null}`,
+		"non-object section":       `{"octavia":[]}`,
 		"missing service":          `{}`,
-		"unknown service":          `{"nova":{}}`,
-		"malformed":                `{`,
+		"other services only":      `{"cinder":{},"manila":{},"neutron":{}}`,
+		"malformed JSON":           `{`,
+		"malformed YAML":           `octavia: [`,
+		"null document":            `null`,
 		"null default":             `{"octavia":{"loadbalancer":null}}`,
 		"fraction":                 `{"octavia":{"loadbalancer":0.5}}`,
 		"overflow":                 `{"octavia":{"loadbalancer":2147483648}}`,
@@ -31,11 +36,16 @@ func TestLoadQuotaDefaults(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "defaults.json")
 			require.NoError(t, os.WriteFile(path, []byte(content), 0600))
 			got, err := LoadQuotaDefaults(path)
-			if name == "valid zero and unlimited" || name == "unrelated services" {
+			switch name {
+			case "valid zero and unlimited", "unrelated services":
 				require.NoError(t, err)
 				require.Equal(t, valid, got)
-			} else {
+			case "missing service", "other services only":
+				require.NoError(t, err)
+				require.Equal(t, upstreamQuotaDefaults(), got)
+			default:
 				require.Error(t, err)
+				require.Nil(t, got)
 			}
 		})
 	}
@@ -46,7 +56,9 @@ func TestLoadQuotaDefaults(t *testing.T) {
 		require.EqualValues(t, -1, value)
 	}
 	_, err = LoadQuotaDefaults(filepath.Join(t.TempDir(), "absent"))
-	require.Error(t, err)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = LoadQuotaDefaults(t.TempDir())
+	require.ErrorAs(t, err, new(*os.PathError))
 }
 
 func TestQuotaDefaultsValidation(t *testing.T) {

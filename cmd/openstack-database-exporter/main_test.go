@@ -412,7 +412,7 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 
 	// Octavia
 	var sampled map[string]*dto.MetricFamily
-	assertGaugeValue(t, families, "openstack_loadbalancer_quota_up", 0)
+	assertGaugeValue(t, families, "openstack_loadbalancer_quota_up", 1)
 	const outcome = "openstack_loadbalancer_quota_usage_recount_up"
 	const timestamp = "openstack_loadbalancer_quota_usage_recount_last_success_timestamp_seconds"
 	require.NotContains(t, families, outcome)
