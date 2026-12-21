@@ -3,6 +3,7 @@ package octavia
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 )
 
@@ -33,7 +34,7 @@ func (d QuotaDefaults) Validate() error {
 
 // LoadQuotaDefaults reads {"octavia": {"loadbalancer": 10, ...}}.
 // No path or an absent Octavia section selects upstream Octavia 2025.2 unlimited defaults.
-func LoadQuotaDefaults(path string) (QuotaDefaults, error) {
+func LoadQuotaDefaults(path string, logger *slog.Logger) (QuotaDefaults, error) {
 	if path == "" {
 		return upstreamQuotaDefaults(), nil
 	}
@@ -50,6 +51,7 @@ func LoadQuotaDefaults(path string) (QuotaDefaults, error) {
 	}
 	raw, ok := services["octavia"]
 	if !ok {
+		logger.Warn("No Octavia section in quota defaults file; using built-in defaults", "path", path)
 		return upstreamQuotaDefaults(), nil
 	}
 	var values map[string]*int32

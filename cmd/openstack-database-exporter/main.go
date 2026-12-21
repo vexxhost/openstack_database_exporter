@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"time"
@@ -104,13 +105,10 @@ func main() {
 	logger.Info("Starting openstack_database_exporter", "version", version.Info())
 	logger.Info("Build context", "build_context", version.BuildContext())
 
-	quotaDefaults, err := loadOctaviaQuotaConfig(*octaviaDatabaseURL, *quotaDefaultsFile, *quotaQueryTimeout)
+	quotaDefaults, err := loadOctaviaQuotaConfig(*octaviaDatabaseURL, *quotaDefaultsFile, *quotaQueryTimeout, logger)
 	if err != nil {
 		logger.Error("Invalid Octavia quota configuration", "error", err)
 		os.Exit(1)
-	}
-	if *octaviaDatabaseURL != "" && *quotaDefaultsFile == "" {
-		logger.Warn("No Octavia quota defaults file configured; assuming Octavia 2025.2 upstream unlimited (-1) defaults")
 	}
 	reg := collector.NewRegistry(collector.Config{
 		CinderDatabaseURL:        *cinderDatabaseURL,
@@ -159,16 +157,19 @@ func main() {
 }
 
 // Disabled Octavia must not read or validate configuration for its collectors.
-func loadOctaviaQuotaConfig(databaseURL, defaultsFile string, timeout time.Duration) (octavia.QuotaDefaults, error) {
+func loadOctaviaQuotaConfig(databaseURL, defaultsFile string, timeout time.Duration, logger *slog.Logger) (octavia.QuotaDefaults, error) {
 	if databaseURL == "" {
 		return nil, nil
 	}
 	if timeout <= 0 {
 		return nil, fmt.Errorf("octavia quota query timeout must be positive")
 	}
-	defaults, err := octavia.LoadQuotaDefaults(defaultsFile)
+	defaults, err := octavia.LoadQuotaDefaults(defaultsFile, logger)
 	if err != nil {
 		return nil, fmt.Errorf("octavia quota defaults file %q: %w", defaultsFile, err)
+	}
+	if defaultsFile == "" {
+		logger.Warn("No Octavia quota defaults file configured; assuming Octavia 2025.2 upstream unlimited (-1) defaults")
 	}
 	return defaults, nil
 }

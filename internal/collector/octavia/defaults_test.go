@@ -2,6 +2,8 @@ package octavia
 
 import (
 	"encoding/json"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +12,7 @@ import (
 )
 
 func TestLoadQuotaDefaults(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	valid := testDefaults()
 	valid["loadbalancer"] = 0
 	valid["member"] = -1
@@ -35,7 +38,7 @@ func TestLoadQuotaDefaults(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "defaults.json")
 			require.NoError(t, os.WriteFile(path, []byte(content), 0600))
-			got, err := LoadQuotaDefaults(path)
+			got, err := LoadQuotaDefaults(path, logger)
 			switch name {
 			case "valid zero and unlimited", "unrelated services":
 				require.NoError(t, err)
@@ -49,15 +52,15 @@ func TestLoadQuotaDefaults(t *testing.T) {
 			}
 		})
 	}
-	got, err := LoadQuotaDefaults("")
+	got, err := LoadQuotaDefaults("", logger)
 	require.NoError(t, err)
 	require.NoError(t, got.Validate())
 	for _, value := range got {
 		require.EqualValues(t, -1, value)
 	}
-	_, err = LoadQuotaDefaults(filepath.Join(t.TempDir(), "absent"))
+	_, err = LoadQuotaDefaults(filepath.Join(t.TempDir(), "absent"), logger)
 	require.ErrorIs(t, err, os.ErrNotExist)
-	_, err = LoadQuotaDefaults(t.TempDir())
+	_, err = LoadQuotaDefaults(t.TempDir(), logger)
 	require.ErrorAs(t, err, new(*os.PathError))
 }
 

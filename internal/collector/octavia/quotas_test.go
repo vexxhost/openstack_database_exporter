@@ -470,10 +470,11 @@ func TestQuotasCollectorUnknownResourceAndTimeout(t *testing.T) {
 func TestQuotasCollectorWithoutDefaultsFile(t *testing.T) {
 	for _, configured := range []bool{false, true} {
 		t.Run(map[bool]string{false: "programmatic nil", true: "no file"}[configured], func(t *testing.T) {
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 			var defaults QuotaDefaults
 			if configured {
 				var err error
-				defaults, err = LoadQuotaDefaults("")
+				defaults, err = LoadQuotaDefaults("", logger)
 				require.NoError(t, err)
 			}
 			db, mock, err := sqlmock.New()
@@ -490,7 +491,6 @@ func TestQuotasCollectorWithoutDefaultsFile(t *testing.T) {
 			}
 			expectLimits()
 			mock.ExpectQuery(regexp.QuoteMeta(octaviadb.QuotaUsageGetAll)).WillReturnRows(sqlmock.NewRows(usageColumns).AddRow("usage-only", "member", 2))
-			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 			registry := prometheus.NewPedanticRegistry()
 			collector := NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), defaults)
 			registry.MustRegister(collector)
