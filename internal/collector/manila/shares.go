@@ -51,19 +51,22 @@ var (
 		nil,
 	)
 
+	shareCapacityLabels = []string{
+		"id", "name", "status", "availability_zone",
+		"share_type", "share_proto", "share_type_name", "project_id",
+	}
+
+	shareGbDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(Namespace, Subsystem, "share_gb"),
+		"share_gb",
+		shareCapacityLabels,
+		nil,
+	)
+
 	shareBytesDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(Namespace, Subsystem, "share_bytes"),
 		"Share provisioned size in bytes (source GiB multiplied by 2^30).",
-		[]string{
-			"id",
-			"name",
-			"status",
-			"availability_zone",
-			"share_type",
-			"share_proto",
-			"share_type_name",
-			"project_id",
-		},
+		shareCapacityLabels,
 		nil,
 	)
 
@@ -120,6 +123,7 @@ func NewSharesCollector(db *sql.DB, logger *slog.Logger) *SharesCollector {
 
 func (c *SharesCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- manilaUpDesc
+	ch <- shareGbDesc
 	ch <- shareBytesDesc
 	ch <- shareStatusDesc
 	ch <- shareStatusCounterDesc
@@ -180,21 +184,9 @@ func (c *SharesCollector) Collect(ch chan<- prometheus.Metric) {
 			statusCounts[status]++
 		}
 
-		// share_bytes metric - size in bytes per share
-		// Label order matches upstream: id, name, status, availability_zone, share_type, share_proto, share_type_name, project_id
-		ch <- prometheus.MustNewConstMetric(
-			shareBytesDesc,
-			prometheus.GaugeValue,
-			float64(size)*(1<<30),
-			shareID,
-			name,
-			status,
-			availabilityZone,
-			shareType,
-			shareProto,
-			shareTypeName,
-			projectID,
-		)
+		capacityLabels := []string{shareID, name, status, availabilityZone, shareType, shareProto, shareTypeName, projectID}
+		ch <- prometheus.MustNewConstMetric(shareGbDesc, prometheus.GaugeValue, float64(size), capacityLabels...)
+		ch <- prometheus.MustNewConstMetric(shareBytesDesc, prometheus.GaugeValue, float64(size)*(1<<30), capacityLabels...)
 
 		// share_status metric - uses mapVolumeStatus like upstream openstack-exporter
 		// Label order matches upstream: id, name, status, size, share_type, share_proto, share_type_name, project_id

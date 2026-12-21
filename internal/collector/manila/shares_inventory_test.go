@@ -62,7 +62,8 @@ print(json.dumps(db.execute(query).fetchall()))
 
 // Each expected row is status, share type, and availability zone, by logical ID.
 func TestSharesInventoryHTTP(t *testing.T) {
-	const shareCapacityBytes = float64(10 * (1 << 30))
+	const shareCapacityGiB = float64(10)
+	const shareCapacityBytes = shareCapacityGiB * (1 << 30)
 	one := func(status, typ, az string) map[string][3]string {
 		return map[string][3]string{"share-1": {status, typ, az}}
 	}
@@ -125,7 +126,7 @@ func TestSharesInventoryHTTP(t *testing.T) {
 			for _, metadata := range tc.want {
 				statusCounts[metadata[0]]++
 			}
-			capacityIDs, statusIDs := map[string]bool{}, map[string]bool{}
+			bytesIDs, legacyIDs, statusIDs := map[string]bool{}, map[string]bool{}, map[string]bool{}
 			familyNames := map[string]bool{}
 			for _, f := range families {
 				familyNames[f.GetName()] = true
@@ -144,18 +145,24 @@ func TestSharesInventoryHTTP(t *testing.T) {
 						count += m.GetGauge().GetValue()
 					case "openstack_sharev2_share_status_counter":
 						require.Equal(t, statusCounts[labels["status"]], m.GetGauge().GetValue())
-					case "openstack_sharev2_share_bytes", "openstack_sharev2_share_status":
+					case "openstack_sharev2_share_bytes", "openstack_sharev2_share_gb", "openstack_sharev2_share_status":
 						expected, ok := tc.want[labels["id"]]
 						require.True(t, ok)
 						require.Equal(t, expected[0], labels["status"])
 						require.Equal(t, expected[1], labels["share_type"])
-						if f.GetName() == "openstack_sharev2_share_bytes" {
-							require.False(t, capacityIDs[labels["id"]])
-							capacityIDs[labels["id"]] = true
+						switch f.GetName() {
+						case "openstack_sharev2_share_bytes":
+							require.False(t, bytesIDs[labels["id"]])
+							bytesIDs[labels["id"]] = true
 							require.Equal(t, expected[2], labels["availability_zone"])
 							require.Equal(t, shareCapacityBytes, m.GetGauge().GetValue())
 							capacity += m.GetGauge().GetValue()
-						} else {
+						case "openstack_sharev2_share_gb":
+							require.False(t, legacyIDs[labels["id"]])
+							legacyIDs[labels["id"]] = true
+							require.Equal(t, expected[2], labels["availability_zone"])
+							require.Equal(t, shareCapacityGiB, m.GetGauge().GetValue())
+						case "openstack_sharev2_share_status":
 							require.False(t, statusIDs[labels["id"]])
 							statusIDs[labels["id"]] = true
 						}
@@ -171,15 +178,16 @@ func TestSharesInventoryHTTP(t *testing.T) {
 			t.Logf("raw_count=%g raw_capacity=%g gathered_count=%g gathered_capacity=%g gather_error=%v HTTP=%d", rawCount, rawCapacity, count, capacity, gatherErr, response.Code)
 			require.NoError(t, gatherErr)
 			require.True(t, familyNames["openstack_sharev2_share_bytes"])
-			require.False(t, familyNames["openstack_sharev2_share_gb"])
+			require.True(t, familyNames["openstack_sharev2_share_gb"])
 			require.Equal(t, 200, response.Code)
 			require.Contains(t, response.Body.String(), "\nopenstack_sharev2_share_bytes{")
-			require.NotContains(t, response.Body.String(), "openstack_sharev2_share_gb")
+			require.Contains(t, response.Body.String(), "\nopenstack_sharev2_share_gb{")
 			require.Equal(t, float64(len(tc.want)), rawCount)
 			require.Equal(t, shareCapacityBytes*float64(len(tc.want)), rawCapacity)
 			require.Equal(t, float64(len(tc.want)), count)
 			require.Equal(t, shareCapacityBytes*float64(len(tc.want)), capacity)
-			require.Len(t, capacityIDs, len(tc.want))
+			require.Len(t, bytesIDs, len(tc.want))
+			require.Equal(t, bytesIDs, legacyIDs)
 			require.Len(t, statusIDs, len(tc.want))
 			require.Contains(t, response.Body.String(), "openstack_heat_up 1")
 			require.Contains(t, response.Body.String(), `openstack_heat_stack_status_counter{status="CREATE_COMPLETE"} 1`)

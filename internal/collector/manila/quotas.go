@@ -105,13 +105,26 @@ func (limits quotaLimits) resolve(resource string, inherited sql.NullInt32) sql.
 }
 
 type quotaScope struct {
-	limits        quotaLimits
-	usage         map[string]quotaUsage
-	shareTypeName string
+	limits              quotaLimits
+	usage               map[string]quotaUsage
+	shareTypeName       string
+	hasCompleteUsageRow bool
 }
 
 func newQuotaScope() *quotaScope {
 	return &quotaScope{limits: make(quotaLimits), usage: make(map[string]quotaUsage)}
+}
+
+func (scope *quotaScope) hasValidShareTypeRecords() bool {
+	if scope.hasCompleteUsageRow {
+		return true
+	}
+	for _, limit := range scope.limits {
+		if limit.Valid {
+			return true
+		}
+	}
+	return false
 }
 
 func (scope *quotaScope) addUsage(resource string, inUse, reserved sql.NullInt32) bool {
@@ -298,8 +311,12 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		scope := ensureType(row.ProjectID.String, row.ShareTypeID.String, row.ShareTypeName)
 		if !row.Resource.Valid || row.Resource.String == "" {
 			skipped++
-		} else if manilaShareTypeQuotaDescs[row.Resource.String] != nil && !scope.addUsage(row.Resource.String, row.InUse, row.Reserved) {
-			skipped++
+		} else if manilaShareTypeQuotaDescs[row.Resource.String] != nil {
+			if scope.addUsage(row.Resource.String, row.InUse, row.Reserved) {
+				scope.hasCompleteUsageRow = true
+			} else {
+				skipped++
+			}
 		}
 	}
 	projectLimit := func(scope *quotaScope, resource string) sql.NullInt32 {
@@ -339,8 +356,10 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		}
 	}
 	keys := make([]shareTypeKey, 0, len(types))
-	for key := range types {
-		keys = append(keys, key)
+	for key, scope := range types {
+		if scope.hasValidShareTypeRecords() {
+			keys = append(keys, key)
+		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].projectID == keys[j].projectID {

@@ -431,24 +431,29 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 	assertMetricExists(t, families, "openstack_sharev2_share_bytes")
 	assertMetricExists(t, families, "openstack_sharev2_share_status")
 	assertMetricExists(t, families, "openstack_sharev2_share_status_counter")
-	if _, legacy := families["openstack_sharev2_share_gb"]; legacy {
-		t.Error("legacy share_gb family is still exposed")
-	}
-	inventoryIDs := map[string]bool{}
-	var shareBytes float64
-	for _, metric := range families["openstack_sharev2_share_bytes"].GetMetric() {
-		for _, label := range metric.Label {
-			if label.GetName() == "id" {
-				if inventoryIDs[label.GetValue()] {
-					t.Errorf("duplicate logical share %s", label.GetValue())
+	wantGiB := map[string]float64{"share-001": 100, "share-zero": 20, "share-retained": 5}
+	for name, factor := range map[string]float64{
+		"openstack_sharev2_share_gb":    1,
+		"openstack_sharev2_share_bytes": 1 << 30,
+	} {
+		family := families[name]
+		require.NotNil(t, family, name)
+		require.Equal(t, dto.MetricType_GAUGE, family.GetType(), name)
+		require.Len(t, family.Metric, len(wantGiB), name)
+		inventoryIDs := map[string]bool{}
+		for _, metric := range family.Metric {
+			id := ""
+			for _, label := range metric.Label {
+				if label.GetName() == "id" {
+					id = label.GetValue()
 				}
-				inventoryIDs[label.GetValue()] = true
 			}
+			require.Contains(t, wantGiB, id, name)
+			require.NotContains(t, inventoryIDs, id, name)
+			inventoryIDs[id] = true
+			require.NotNil(t, metric.Gauge, name)
+			require.Equal(t, wantGiB[id]*factor, metric.GetGauge().GetValue(), name)
 		}
-		shareBytes += metric.GetGauge().GetValue()
-	}
-	if len(inventoryIDs) != 3 || shareBytes != 125*(1<<30) {
-		t.Errorf("logical share inventory: ids=%v bytes=%g", inventoryIDs, shareBytes)
 	}
 	for i, resource := range manilaResources {
 		factor := float64(1)

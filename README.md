@@ -197,13 +197,21 @@ explicit limit still takes precedence over an invalid inherited value. The
 configured fallback applies when the stored default for the resource is absent.
 Usage, reservations and other resource limits remain available independently.
 User overrides discover project owners but never replace project limits.
-Usage-only and override-only owners remain visible. Configure Keystone for
-project names, domains and idle projects;
-without metadata the owner ID becomes `tenant` and `domain_id` is empty.
-Limits and usage with a share-type ID still identify their type when its joined
-name is NULL. Deleted, missing and unnamed share types retain their
-`share_type` ID with an empty `share_type_name`. Untyped usage belongs to
-project accounting.
+Project-level coverage includes all eligible discovered projects, including
+usage-only, override-only, idle and default-only projects. Configure Keystone
+to discover idle projects and resolve project names and domains. Without
+metadata, the owner ID becomes `tenant` and `domain_id` is empty.
+
+Share-type quotas cover only project/type pairs with a valid explicit limit or
+at least one complete accounting row for a supported resource. Zero and
+unlimited limits qualify. A row with zero usage and zero reservations also
+qualifies because it records accounting for that pair. Defaults, NULL-only
+overrides and invalid-only records never establish a typed scope. Within a
+qualifying pair, each limit and accounting component follows the rules above.
+A missing type-specific sample can mean no qualifying records exist for that
+pair or that a component was omitted as invalid. Treat usage as zero only
+when the sample reports zero. A valid `share_type` ID still identifies its type when the
+joined name is NULL or empty. Untyped usage belongs to project accounting.
 
 Use the existing `--quota.defaults-file` / `QUOTA_DEFAULTS_FILE` for effective
 Manila `[quota]` settings. Source capacity settings remain in GiB:
@@ -282,12 +290,17 @@ and instance ID tie-breaking. Status, type and availability zone come from that
 same instance; missing instances leave that metadata empty. Status and count
 metric names and label keys remain unchanged. The `size` label remains in GiB.
 
-The existing inventory family `openstack_sharev2_share_gb` is renamed to
-`openstack_sharev2_share_bytes`, preserving its labels. Update dashboards and
-recording rules to the new name. All Manila capacity values now multiply source
-GiB by `2^30`, including negative usage, reservations and inventory values;
-only an unlimited quota **limit** of `-1` stays unscaled. No legacy alias is
-exported.
+The deprecated inventory gauge `openstack_sharev2_share_gb` reports capacity
+in GiB. Its preferred replacement, `openstack_sharev2_share_bytes`, reports
+bytes using the same labels and logical shares. Both gauges are emitted
+temporarily while dashboards and recording rules migrate. The intended
+transition is one upstream release. Actual removal timing depends on
+VEXXHOST's release strategy.
+
+Update queries to use `openstack_sharev2_share_bytes` and adjust thresholds
+and units accordingly. Byte-valued metrics multiply source GiB by `2^30`,
+including negative usage, reservations and inventory values. The unlimited
+quota **limit** of `-1` keeps its sentinel value.
 
 This contribution uses the raw project/share-type quota queries and
 `ShareGetInventory` from

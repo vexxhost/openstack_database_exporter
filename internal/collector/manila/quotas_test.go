@@ -212,6 +212,105 @@ func TestQuotasCollector(t *testing.T) {
 	require.NoError(t, metaMock.ExpectationsWereMet())
 }
 
+func TestHybridQuotaCoverage(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	metaDB, metaMock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = metaDB.Close() })
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	metaMock.ExpectQuery(regexp.QuoteMeta(keystonedb.ListProjects)).WillReturnRows(
+		sqlmock.NewRows([]string{"id", "name", "description", "enabled", "domain_id", "parent_id", "is_domain", "tags"}).
+			AddRow("idle", "Idle Project", "", 1, "domain", "", 0, ""))
+	rows := emptyQuotaRows()
+	rows[0].AddRow("shares", 80)
+	rows[1].AddRow("p1", "shares", 20)
+	rows[2].AddRow("default-only", "user", "shares", 2)
+	rows[3].AddRow("p1", "user", "shares", 7, 3)
+	rows[4].AddRow("p1", "gold", "Gold", "shares", 0).
+		AddRow("p1", "gold", "Gold", "snapshots", nil).
+		AddRow("p1", "silver", "", "shares", -1).
+		AddRow("default-only", "gold", "Gold", "shares", nil).
+		AddRow("p1", "invalid", nil, "shares", -2).
+		AddRow("p1", "ambiguous", nil, "shares", 5).
+		AddRow("p1", "ambiguous", nil, "shares", nil)
+	rows[5].AddRow("p1", "usage", "Usage", nil, "shares", 4, 2).
+		AddRow("p1", "usage", "Usage", "broken", "shares", nil, -1).
+		AddRow("p2", "unnamed", nil, nil, "shares", 0, 0).
+		AddRow("p1", "null-accounting", nil, nil, "shares", nil, nil).
+		AddRow("p1", "partial-accounting", nil, nil, "shares", 3, nil).
+		AddRow("p1", "unsupported", nil, nil, "encryption_keys", 5, 0).
+		AddRow("p1", "", nil, nil, "shares", 4, 2)
+	expectQuotaRows(mock, rows)
+	mock.ExpectQuery(regexp.QuoteMeta(maniladb.ShareGetInventory)).WillReturnRows(
+		sqlmock.NewRows([]string{"id", "name", "project_id", "size", "share_proto", "status", "share_type", "share_type_name", "availability_zone"}).
+			AddRow("share-1", "one", "p1", 7, "NFS", "available", "gold", "Gold", "az").
+			AddRow("share-2", "two", "p2", 0, "NFS", nil, "", "", ""))
+	resolver := project.NewResolver(logger, keystonedb.New(metaDB), time.Hour)
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(NewSharesCollector(db, logger), NewQuotasCollector(db, logger, resolver, nil))
+	mock.MatchExpectationsInOrder(false) // Inventory and quota collection can run concurrently.
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.NoError(t, metaMock.ExpectationsWereMet())
+
+	projectCounts, typeCounts := map[string]int{}, map[[2]string]int{}
+	samples := map[string]float64{}
+	projectSeries, typeSeries, legacySeries := 0, 0, 0
+	for _, family := range families {
+		name := strings.TrimPrefix(family.GetName(), "openstack_sharev2_")
+		for _, metric := range family.Metric {
+			labels := map[string]string{}
+			for _, label := range metric.Label {
+				labels[label.GetName()] = label.GetValue()
+			}
+			pid, tid := labels["tenant_id"], labels["share_type"]
+			switch {
+			case name == "share_gb":
+				legacySeries++
+				continue
+			case name == "quota_up", name == "quota_skipped_records":
+			case strings.HasPrefix(name, "quota_"):
+				projectSeries++
+				projectCounts[pid]++
+				if pid == "idle" {
+					require.Equal(t, "Idle Project", labels["tenant"])
+					require.Equal(t, "domain", labels["domain_id"])
+				}
+			case strings.HasPrefix(name, "share_type_quota_"):
+				typeSeries++
+				typeCounts[[2]string{pid, tid}]++
+				require.Contains(t, labels, "share_type_name")
+				require.Equal(t, map[string]string{"gold": "Gold", "usage": "Usage"}[tid], labels["share_type_name"])
+			default:
+				continue
+			}
+			key := strings.Join([]string{name, pid, tid, labels["type"]}, "/")
+			require.NotContains(t, samples, key)
+			samples[key] = metric.GetGauge().GetValue()
+		}
+	}
+	t.Logf("project quota series=%d, share-type quota series=%d, total quota series=%d, legacy inventory series=%d",
+		projectSeries, typeSeries, projectSeries+typeSeries, legacySeries)
+	require.Equal(t, map[string]int{"idle": 34, "default-only": 34, "p1": 34, "p2": 34}, projectCounts)
+	require.Equal(t, map[[2]string]int{{"p1", "gold"}: 17, {"p1", "silver"}: 18, {"p1", "usage"}: 17, {"p2", "unnamed"}: 18}, typeCounts)
+	require.Equal(t, 2, legacySeries)
+	requireQuotaSamples(t, samples, map[string]float64{
+		"quota_up///": 1, "quota_skipped_records///": 8,
+		"quota_shares/idle//limit": 80, "quota_shares/default-only//limit": 80,
+		"quota_shares/p1//in_use": 7, "quota_shares/p1//reserved": 3,
+		"quota_shares/p2//in_use": 0, "quota_shares/p2//reserved": 0,
+		"share_type_quota_shares/p1/gold/limit": 0, "share_type_quota_shares/p1/silver/limit": -1,
+		"share_type_quota_shares/p1/usage/limit": 20, "share_type_quota_shares/p1/usage/reserved": 1,
+		"share_type_quota_shares/p2/unnamed/limit":  80,
+		"share_type_quota_shares/p2/unnamed/in_use": 0, "share_type_quota_shares/p2/unnamed/reserved": 0,
+	})
+	require.NotContains(t, samples, "share_type_quota_snapshots/p1/gold/limit")
+	require.NotContains(t, samples, "share_type_quota_shares/p1/usage/in_use")
+}
+
 func TestQuotasCollectorFailures(t *testing.T) {
 	for index := range quotaQueries {
 		for _, scenario := range []string{"query error", "scan error", "iteration error", "timeout"} {

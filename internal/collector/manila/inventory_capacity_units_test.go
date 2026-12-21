@@ -10,11 +10,12 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	queries "github.com/vexxhost/openstackdb/manila/db"
 )
 
-func TestInventoryCapacityBytes(t *testing.T) {
+func TestInventoryCapacityUnits(t *testing.T) {
 	for _, raw := range []int32{-1, 0, 1, 20, 2147483647} {
 		t.Run(fmt.Sprint(raw), func(t *testing.T) {
 			db, mock, err := sqlmock.New()
@@ -33,21 +34,28 @@ func TestInventoryCapacityBytes(t *testing.T) {
 			reg.MustRegister(NewSharesCollector(db, logger))
 			families, err := reg.Gather()
 			require.NoError(t, err)
+			capacity := map[string]struct {
+				help  string
+				value float64
+			}{
+				"openstack_sharev2_share_gb":    {"share_gb", float64(raw)},
+				"openstack_sharev2_share_bytes": {"Share provisioned size in bytes (source GiB multiplied by 2^30).", float64(raw) * (1 << 30)},
+			}
 			seen := map[string]bool{}
 			for _, f := range families {
 				name := f.GetName()
 				seen[name] = true
-				require.NotEqual(t, "openstack_sharev2_share_gb", name)
 				if name == "openstack_sharev2_up" {
 					require.Len(t, f.Metric, 1)
 					require.EqualValues(t, 1, f.Metric[0].GetGauge().GetValue())
 				}
-				if name == "openstack_sharev2_share_bytes" {
+				if want, ok := capacity[name]; ok {
 					require.Len(t, f.Metric, 1)
-					require.Contains(t, f.GetHelp(), "GiB")
+					require.Equal(t, want.help, f.GetHelp())
+					require.Equal(t, dto.MetricType_GAUGE, f.GetType())
 					m := f.Metric[0]
 					require.NotNil(t, m.Gauge)
-					require.Equal(t, float64(raw)*(1<<30), m.GetGauge().GetValue())
+					require.Equal(t, want.value, m.GetGauge().GetValue())
 					labels := map[string]string{}
 					for _, l := range m.Label {
 						labels[l.GetName()] = l.GetValue()
@@ -67,6 +75,7 @@ func TestInventoryCapacityBytes(t *testing.T) {
 				}
 			}
 			require.True(t, seen["openstack_sharev2_share_bytes"])
+			require.True(t, seen["openstack_sharev2_share_gb"])
 			require.True(t, seen["openstack_sharev2_share_status"])
 			require.True(t, seen["openstack_sharev2_shares_counter"])
 			require.True(t, seen["openstack_sharev2_up"])

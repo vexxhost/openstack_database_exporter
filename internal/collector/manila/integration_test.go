@@ -87,22 +87,27 @@ openstack_sharev2_up 1
 		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 		families, err := reg.Gather()
 		require.NoError(t, err)
-		var capacity float64
+		capacities := map[string]float64{}
 		for _, family := range families {
-			if family.GetName() == "openstack_sharev2_share_bytes" {
+			name := family.GetName()
+			if name == "openstack_sharev2_share_bytes" || name == "openstack_sharev2_share_gb" {
 				require.Len(t, family.Metric, 2)
 				for _, metric := range family.Metric {
-					capacity += metric.GetGauge().GetValue()
+					require.NotNil(t, metric.Gauge)
+					capacities[name] += metric.GetGauge().GetValue()
 				}
 			}
 		}
-		require.Equal(t, float64(600*(1<<30)), capacity)
+		require.Equal(t, map[string]float64{
+			"openstack_sharev2_share_bytes": 600 * (1 << 30),
+			"openstack_sharev2_share_gb":    600,
+		}, capacities)
 
-		// 2 active shares × 2 (share_bytes + share_status) = 4
-		// + 1 up + 1 shares_counter + 19 status_counter = 25
+		// 2 active shares × 3 (share_gb + share_bytes + share_status) = 6
+		// + 1 up + 1 shares_counter + 19 status_counter = 27
 		count := testutil.CollectAndCount(collector)
-		if count != 25 {
-			t.Fatalf("expected 25 metrics, got %d", count)
+		if count != 27 {
+			t.Fatalf("expected 27 metrics, got %d", count)
 		}
 
 		expected := `# HELP openstack_sharev2_shares_counter shares_counter
@@ -131,7 +136,7 @@ func TestIntegration_QuotasCollector(t *testing.T) {
 		`INSERT INTO quota_usages (project_id, user_id, share_type_id, resource, in_use, reserved, deleted) VALUES
         ('p1', 'u1', NULL, 'shares', 2, 1, 0), ('p1', 'u2', NULL, 'shares', 3, 2, 0),
         ('p1', NULL, 't1', 'shares', 5, 3, 0), ('p1', NULL, 't2', 'shares', 5, 3, 0), ('p1', NULL, 'retired', 'shares', 999, 999, 0), ('p1', NULL, 't1', 'shares', 999, 999, -1), ('p1', 'u1', NULL, 'shares', 999, 999, -1),
-        ('usage-only', 'u1', NULL, 'shares', 4, 1, 0)`,
+        ('usage-only', 'u1', NULL, 'shares', 4, 1, 0), ('type-only', NULL, 't2', 'shares', 0, 0, 0)`,
 	)
 	// Match Manila's integer soft-delete convention for accounting and limits.
 	itest.SeedSQL(t, db,
@@ -163,6 +168,9 @@ func TestIntegration_QuotasCollector(t *testing.T) {
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t1",share_type_name="gold",tenant="p1",tenant_id="p1",type="in_use"} 5`,
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t1",share_type_name="gold",tenant="p1",tenant_id="p1",type="limit"} 10`,
 		`openstack_sharev2_quota_shares{domain_id="",tenant="type-only",tenant_id="type-only",type="limit"} 80`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t2",share_type_name="silver",tenant="type-only",tenant_id="type-only",type="limit"} 80`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t2",share_type_name="silver",tenant="type-only",tenant_id="type-only",type="in_use"} 0`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t2",share_type_name="silver",tenant="type-only",tenant_id="type-only",type="reserved"} 0`,
 		`openstack_sharev2_quota_shares{domain_id="",tenant="usage-only",tenant_id="usage-only",type="in_use"} 4`,
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t1",share_type_name="gold",tenant="p1",tenant_id="p1",type="reserved"} 3`,
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t2",share_type_name="silver",tenant="p1",tenant_id="p1",type="in_use"} 5`,
@@ -200,15 +208,17 @@ func TestIntegration_QuotasCollector(t *testing.T) {
 	// valid rows in both query scopes to exercise completeness across rows.
 	itest.SeedSQL(t, db,
 		`UPDATE quota_classes SET hard_limit = NULL WHERE deleted = 0 AND resource = 'shares'`,
+		`INSERT INTO project_share_type_quotas (project_id, share_type_id, resource, hard_limit, deleted) VALUES ('usage-only', 't1', 'shares', NULL, 0)`,
 		`INSERT INTO quota_usages (project_id, user_id, share_type_id, resource, in_use, reserved, deleted) VALUES
         ('p1', 'broken', NULL, 'shares', NULL, -1, 0),
         ('p1', 'broken', 't2', 'shares', 0, NULL, 0),
         ('p1', 'broken', NULL, 'backups', NULL, NULL, 0),
+        ('usage-only', 'broken', 't2', 'shares', NULL, NULL, 0),
         ('p1', 'broken', '', 'shares', 1, 1, 0)`,
 	)
 	body = scrape()
 	for _, line := range []string{
-		`openstack_sharev2_quota_up 1`, `openstack_sharev2_quota_skipped_records 5`, `openstack_sharev2_up 1`,
+		`openstack_sharev2_quota_up 1`, `openstack_sharev2_quota_skipped_records 7`, `openstack_sharev2_up 1`,
 		`openstack_sharev2_quota_shares{domain_id="",tenant="p1",tenant_id="p1",type="reserved"} 2`,
 		`openstack_sharev2_quota_shares{domain_id="",tenant="p1",tenant_id="p1",type="limit"} 20`,
 		`openstack_sharev2_quota_shares{domain_id="",tenant="usage-only",tenant_id="usage-only",type="in_use"} 4`,
@@ -227,11 +237,14 @@ func TestIntegration_QuotasCollector(t *testing.T) {
 		`openstack_sharev2_quota_backups{domain_id="",tenant="p1",tenant_id="p1",type="reserved"}`,
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t2",share_type_name="silver",tenant="p1",tenant_id="p1",type="reserved"}`,
 		`share_type=""`,
+		`share_type="t1",share_type_name="gold",tenant="usage-only",tenant_id="usage-only"`,
+		`share_type="t2",share_type_name="silver",tenant="usage-only",tenant_id="usage-only"`,
 	} {
 		require.NotContains(t, body, sample)
 	}
 	itest.SeedSQL(t, db,
 		`UPDATE quota_usages SET deleted = id WHERE user_id = 'broken'`,
+		`UPDATE project_share_type_quotas SET deleted = id WHERE project_id = 'usage-only'`,
 		`UPDATE quota_classes SET hard_limit = 80 WHERE deleted = 0 AND resource = 'shares'`,
 	)
 	body = scrape()
