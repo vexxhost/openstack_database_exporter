@@ -151,18 +151,41 @@ released in openstackdb v0.4.0, which this module requires.
 
 ### Neutron project quotas
 
+The nine existing resource gauges keep their names. Their prefix is
+`openstack_neutron_quota_`, followed by `floatingip`, `router`, `network`,
+`port`, `security_group`, `security_group_rule`, `subnet`, `subnetpool`, or
+`rbac_policy`.
 
-The existing `openstack_neutron_quota_floatingip`, `quota_router`,
-`quota_network`, `quota_port`, `quota_security_group`, and
-`quota_security_group_rule` families report `type="limit|used|reserved"` (each
-suffix has the `openstack_neutron_` prefix). All quota families now have
-`tenant,tenant_id,domain_id,type` labels. The original Neutron `type="used"`
-convention is preserved for all nine families, without aliases. Additional
-identity labels change series identity: review exact label matching, joins,
-aggregations and recording rules, even where existing `type="used"` selectors
-still work. Group by `tenant_id` for project identity and `domain_id` for domain
-attribution. Names are not unique. Unknown Keystone owners retain their project
-ID as `tenant` and an empty `domain_id`; no domain is inferred from a name.
+| Metric families | Previous labels | Current labels |
+| --- | --- | --- |
+| Nine resource quota gauges | `tenant`, `type` | `tenant`, `tenant_id`, `domain_id`, `type` |
+| `openstack_neutron_quota_up`, `openstack_neutron_quota_skipped_records` | Absent | None |
+
+All nine resource gauges keep the three `type` values `limit`, `used`, and
+`reserved`. The `reserved` value now measures active reservations in place of
+the historical constant zero. Use `type="used"` for Neutron quota usage.
+Other collectors, such as Octavia, use `type="in_use"` for quota usage. Use the
+service-specific selector in cross-service dashboards and recording rules.
+
+Previously, Neutron emitted quota metrics for projects found in quota override
+rows or Keystone. The `tenant` label used the Keystone name when the project
+was known and the ID when it was unknown. The collector now also discovers
+projects from usage and reservation rows. `tenant_id` holds the project ID.
+`tenant` uses the Keystone project name when available, and `domain_id` holds
+the Keystone domain ID. A failed metadata refresh retains cached metadata. If
+there is no Keystone entry for a project, `tenant` falls back to the project ID
+and `domain_id` is empty. An empty Keystone name also falls back to the project
+ID and retains the resolved domain ID.
+
+The added labels create new time series at rollout, so historical samples still
+have the old label set. A selector such as
+`openstack_neutron_quota_port{type="used"}` still matches the resource gauge.
+Update dashboard groupings, recording rules, alerts, and vector matches that
+depend on the old label set. Use `tenant_id` for project grouping and joins
+when both inputs expose that label, with any additional labels needed for a
+unique match. Use `domain_id` for domain grouping. Project names can repeat
+across domains. Metadata changes, including recovery from fallback, can create
+another series for the same project ID.
 
 This implementation assumes **Neutron 2025.2 DbQuotaNoLockDriver**. Usage counts
 rows owned directly by each project; reservations sum active joined
@@ -232,13 +255,22 @@ warning per reason per scrape.
 
 Neutron stores naive UTC expiration timestamps. The reservation query uses
 `UTC_TIMESTAMP()` once per statement, independently of the exporter clock and
-connection location. Explicitly empty usage and reservation owners are
-system-owned and are skipped. NULL and whitespace owners returned by SQL
-remain invalid; SQL-filtered records are not counted as skipped.
+connection location.
 
-Metadata fallback can temporarily change series identity until Keystone enrichment
-succeeds. Validate dashboard queries and alerts against the new identity labels
-before production rollout.
+For quota usage and reservations across all nine resources, openstackdb v0.4.0
+SQL filters out NULL owners. The collector skips returned usage aggregates and
+active reservation deltas whose owner is exactly the empty string, without
+counting them in `openstack_neutron_quota_skipped_records`. This covers system
+resources stored with an empty owner. The filter checks only the owner field.
+A row without a project ID cannot be charged to a project's quota. Whitespace-only
+owners returned by SQL follow malformed-record handling, as do empty owners
+on supported quota override rows. A usable project ID whose Keystone metadata
+is missing still participates in quota accounting with the fallback labels above.
+
+Usage totals exclude empty-owner rows. Historical totals that included an
+empty-owner bucket can therefore be higher without a change in project-owned
+usage. The old collector could emit `tenant=""` when a quota override introduced
+the empty project ID. An empty-owner usage row alone did not create that series.
 
 Before rollout, confirm the deployed driver, effective defaults, enabled resource
 plugins, reservation schema, Keystone access, query plans and API patch version.
