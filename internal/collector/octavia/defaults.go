@@ -3,6 +3,7 @@ package octavia
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 )
 
@@ -32,8 +33,8 @@ func (d QuotaDefaults) Validate() error {
 }
 
 // LoadQuotaDefaults reads {"octavia": {"loadbalancer": 10, ...}}.
-// No path selects upstream Octavia 2025.2 unlimited defaults.
-func LoadQuotaDefaults(path string) (QuotaDefaults, error) {
+// No path or an absent Octavia section selects upstream Octavia 2025.2 unlimited defaults.
+func LoadQuotaDefaults(path string, logger *slog.Logger) (QuotaDefaults, error) {
 	if path == "" {
 		return upstreamQuotaDefaults(), nil
 	}
@@ -45,11 +46,17 @@ func LoadQuotaDefaults(path string) (QuotaDefaults, error) {
 	if err := json.Unmarshal(data, &services); err != nil {
 		return nil, fmt.Errorf("parsing quota defaults: %w", err)
 	}
+	if services == nil {
+		return nil, fmt.Errorf("parsing quota defaults: expected a JSON object")
+	}
+	raw, ok := services["octavia"]
+	if !ok {
+		logger.Warn("No Octavia section in quota defaults file; using built-in defaults", "path", path)
+		return upstreamQuotaDefaults(), nil
+	}
 	var values map[string]*int32
-	if raw, ok := services["octavia"]; ok {
-		if err := json.Unmarshal(raw, &values); err != nil {
-			return nil, fmt.Errorf("parsing octavia quota defaults: %w", err)
-		}
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return nil, fmt.Errorf("parsing octavia quota defaults: %w", err)
 	}
 	defaults := make(QuotaDefaults)
 	for resource, value := range values {

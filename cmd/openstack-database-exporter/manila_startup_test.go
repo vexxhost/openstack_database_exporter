@@ -80,9 +80,10 @@ func TestManilaQuotaStartup(t *testing.T) {
 }
 
 func TestSharedQuotaDefaultsFile(t *testing.T) {
-	m, err := manila.LoadQuotaDefaults("", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	m, err := manila.LoadQuotaDefaults("", logger)
 	require.NoError(t, err)
-	o, err := octavia.LoadQuotaDefaults("")
+	o, err := octavia.LoadQuotaDefaults("", logger)
 	require.NoError(t, err)
 	negative := maps.Clone(m)
 	negative["shares"] = -2
@@ -104,7 +105,7 @@ func TestSharedQuotaDefaultsFile(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, body, 0600))
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&logs, nil))
-			gotO, err := loadOctaviaQuotaConfig("enabled", path, time.Second)
+			gotO, err := loadOctaviaQuotaConfig("enabled", path, time.Second, logger)
 			require.NoError(t, err)
 			require.Equal(t, o, gotO)
 			gotM, err := loadManilaQuotaConfig("enabled", path, time.Second, logger)

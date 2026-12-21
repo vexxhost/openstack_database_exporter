@@ -35,7 +35,7 @@ const quotaQueryTimeout = 5 * time.Second
 
 var quotaUpDesc = prometheus.NewDesc(
 	prometheus.BuildFQName(Namespace, Subsystem, "quota_up"),
-	"Whether current Octavia limits and usable usage counts cover every observed project. Partial quota data may be available when zero.", nil, nil,
+	"Whether Octavia quota limits were collected successfully.", nil, nil,
 )
 
 var recountUpDesc = prometheus.NewDesc(
@@ -163,10 +163,6 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	result, usable := c.recountView(projects)
 	result.emitDiagnostics(ch)
-	up := 0.0
-	if usable {
-		up = 1
-	}
 	ids := make([]string, 0, len(projects))
 	for pid := range projects {
 		ids = append(ids, pid)
@@ -190,9 +186,6 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		_, known := result.known[pid]
 		counts := result.usage[pid]
 		covered := usable && (known || counts != nil)
-		if !covered {
-			up = 0
-		}
 		for _, resource := range octaviaQuotaResources {
 			limit := c.defaults[resource.metric]
 			if values := byProject[pid]; values != nil {
@@ -205,7 +198,7 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 			}
 		}
 	}
-	ch <- prometheus.MustNewConstMetric(quotaUpDesc, prometheus.GaugeValue, up)
+	ch <- prometheus.MustNewConstMetric(quotaUpDesc, prometheus.GaugeValue, 1)
 }
 
 // Capture the generation and reserve the single attempt under the same lock.
