@@ -64,16 +64,30 @@ func gatherRecount(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 	values := map[string]float64{}
 	for _, f := range families {
 		key := f.GetName()[len("openstack_loadbalancer_quota_"):]
+		switch key {
+		case "up", "usage_recount_up", "usage_recount_last_success_timestamp_seconds":
+			require.Len(t, f.Metric, 1)
+			require.Empty(t, f.Metric[0].GetLabel())
+			require.NotNil(t, f.Metric[0].GetGauge())
+			values[key] = f.Metric[0].GetGauge().GetValue()
+			continue
+		case "member":
+		default:
+			require.Contains(t, octaviaQuotaDescs, key)
+			continue
+		}
 		for _, m := range f.Metric {
-			if key == "member" {
-				labels := map[string]string{}
-				for _, l := range m.Label {
-					labels[l.GetName()] = l.GetValue()
-				}
-				values[labels["tenant_id"]+"/"+labels["type"]] = m.GetGauge().GetValue()
-			} else if len(m.Label) == 0 {
-				values[key] = m.GetGauge().GetValue()
+			labels := map[string]string{}
+			for _, l := range m.Label {
+				labels[l.GetName()] = l.GetValue()
 			}
+			require.Equal(t, map[string]string{"tenant": labels["tenant_id"], "tenant_id": labels["tenant_id"], "type": labels["type"], "domain_id": ""}, labels)
+			require.NotEmpty(t, labels["tenant_id"])
+			require.Contains(t, []string{"limit", "in_use"}, labels["type"])
+			sample := labels["tenant_id"] + "/" + labels["type"]
+			require.NotContains(t, values, sample)
+			require.NotNil(t, m.GetGauge())
+			values[sample] = m.GetGauge().GetValue()
 		}
 	}
 	return values
@@ -87,7 +101,7 @@ func TestRecountLifecycle(t *testing.T) {
 		const outcome = "usage_recount_up"
 		const timestamp = "usage_recount_last_success_timestamp_seconds"
 		cold := gather()
-		require.Equal(t, map[string]float64{"up": 0, "idle/limit": 40, "removed/limit": 40}, cold)
+		require.Equal(t, map[string]float64{"up": 1, "idle/limit": 40, "removed/limit": 40}, cold)
 		time.Sleep(61 * time.Second)
 		require.Equal(t, cold, gather())
 		require.EqualValues(t, 1, r.attempts.Load())
@@ -96,7 +110,7 @@ func TestRecountLifecycle(t *testing.T) {
 		synctest.Wait()
 		first := float64(time.Now().Unix())
 		r.projects = []string{"idle", "new"}
-		partial := map[string]float64{"up": 0, outcome: 1, timestamp: first, "idle/limit": 40, "idle/in_use": 0, "new/limit": 40, "counted/limit": 40, "counted/in_use": 2 << 32}
+		partial := map[string]float64{"up": 1, outcome: 1, timestamp: first, "idle/limit": 40, "idle/in_use": 0, "new/limit": 40, "counted/limit": 40, "counted/in_use": 2 << 32}
 		time.Sleep(time.Minute - time.Nanosecond)
 		require.Equal(t, partial, gather())
 		synctest.Wait()
@@ -108,15 +122,15 @@ func TestRecountLifecycle(t *testing.T) {
 		time.Sleep(2 * time.Minute)
 		require.Equal(t, partial, gather()) // 180 seconds is still usable.
 		time.Sleep(time.Nanosecond)
-		expired := map[string]float64{"up": 0, outcome: 1, timestamp: first, "idle/limit": 40, "new/limit": 40}
+		expired := map[string]float64{"up": 1, outcome: 1, timestamp: first, "idle/limit": 40, "new/limit": 40}
 		require.Equal(t, expired, gather())
 		r.responses <- nil
 		synctest.Wait()
-		refreshed := gather()
-		require.EqualValues(t, 1, refreshed["up"])
-		require.Contains(t, refreshed, "new/in_use")
-		require.Zero(t, refreshed["new/in_use"])
-		require.NotContains(t, refreshed, "counted/limit")
+		refreshed := map[string]float64{
+			"up": 1, outcome: 1, timestamp: float64(time.Now().UnixNano()) / 1e9,
+			"idle/limit": 40, "idle/in_use": 0, "new/limit": 40, "new/in_use": 0,
+		}
+		require.Equal(t, refreshed, gather())
 		time.Sleep(time.Minute)
 		r.limitErr = errors.New("limits unavailable")
 		require.Equal(t, map[string]float64{"up": 0, outcome: 1, timestamp: refreshed[timestamp]}, gather())
@@ -127,7 +141,7 @@ func TestRecountLifecycle(t *testing.T) {
 		row.InUse = -1
 		r.responses <- []octaviadb.QuotaUsageGetAllRow{row}
 		synctest.Wait()
-		failed := map[string]float64{"up": 0, outcome: 0, timestamp: refreshed[timestamp], "idle/limit": 40, "new/limit": 40}
+		failed := map[string]float64{"up": 1, outcome: 0, timestamp: refreshed[timestamp], "idle/limit": 40, "new/limit": 40}
 		time.Sleep(time.Minute - time.Nanosecond)
 		require.Equal(t, failed, gather())
 		synctest.Wait()
@@ -136,7 +150,8 @@ func TestRecountLifecycle(t *testing.T) {
 		require.Equal(t, failed, gather())
 		r.responses <- nil
 		synctest.Wait()
-		require.EqualValues(t, 1, gather()["up"])
+		refreshed[timestamp] = float64(time.Now().UnixNano()) / 1e9
+		require.Equal(t, refreshed, gather())
 		time.Sleep(time.Hour)
 		synctest.Wait()
 		require.EqualValues(t, 4, r.attempts.Load(), "no queued or periodic work")
@@ -189,14 +204,12 @@ func TestRecountScrapeCadence(t *testing.T) {
 					time.Sleep(cadenceRecountLatency)
 					synctest.Wait()
 					require.EqualValues(t, 40, metrics["p/limit"], "scrape %d", scrape+1)
-					require.Contains(t, metrics, "up")
+					require.EqualValues(t, 1, metrics["up"])
 					if scrape > 0 && tc.usable {
 						require.Contains(t, metrics, "p/in_use", "scrape %d (%s after start)", scrape+1, scrapedAt)
 						require.EqualValues(t, 3, metrics["p/in_use"])
-						require.EqualValues(t, 1, metrics["up"])
 					} else {
 						require.NotContains(t, metrics, "p/in_use")
-						require.Zero(t, metrics["up"])
 					}
 					if scrape > 0 {
 						require.EqualValues(t, 1, metrics["usage_recount_up"])
@@ -224,14 +237,17 @@ func TestConcurrentRecountAdmission(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, done, n, "gathers must finish while usage query is blocked")
 		for range n {
-			require.Equal(t, map[string]float64{"up": 0, "p/limit": 40}, <-done)
+			require.Equal(t, map[string]float64{"up": 1, "p/limit": 40}, <-done)
 		}
 		require.EqualValues(t, 1, r.attempts.Load())
 		r.responses <- nil
 		synctest.Wait()
-		require.EqualValues(t, 1, gatherRecount(t, reg)["up"])
+		require.Equal(t, map[string]float64{
+			"up": 1, "p/limit": 40, "p/in_use": 0, "usage_recount_up": 1,
+			"usage_recount_last_success_timestamp_seconds": float64(time.Now().UnixNano()) / 1e9,
+		}, gatherRecount(t, reg))
 		other := recountRegistry(r)
-		require.Equal(t, map[string]float64{"up": 0, "p/limit": 40}, gatherRecount(t, other))
+		require.Equal(t, map[string]float64{"up": 1, "p/limit": 40}, gatherRecount(t, other))
 		synctest.Wait()
 		require.EqualValues(t, 2, r.attempts.Load())
 		r.responses <- nil
