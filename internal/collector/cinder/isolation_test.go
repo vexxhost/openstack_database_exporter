@@ -3,6 +3,7 @@ package cinder
 import (
 	"bytes"
 	"log/slog"
+	"strings"
 	"testing"
 
 	dto "github.com/prometheus/client_model/go"
@@ -167,6 +168,7 @@ func TestQuotasInvalidProjectLimits(t *testing.T) {
 	require.EqualValues(t, 1, quotaSample(t, f, "quota_up", nil))
 	require.EqualValues(t, 4, quotaSample(t, f, "quota_skipped_records", nil))
 	require.Contains(t, logs.String(), "project limit below -1")
+	require.NotContains(t, logs.String(), "unavailable or ambiguous volume type")
 	require.NotContains(t, logs.String(), "invalid shared default")
 	require.NotContains(t, logs.String(), "hard_limit")
 	p := map[string]string{"tenant_id": "p"}
@@ -208,28 +210,43 @@ func TestQuotasInvalidDuplicateOrder(t *testing.T) {
 
 func TestQuotasUnavailableTypes(t *testing.T) {
 	db, mock, _, resolver := newQuotaTest(t)
-	rows := quotaRows()
-	rows[0].AddRow("p", "gigabytes_old_ssd", -2).AddRow("p", "gigabytes_fast_ssd", 30).AddRow("p", "other_old_ssd", 12)
-	rows[1].AddRow("p", "volumes_old_ssd", 0, 0).AddRow("p", "backups_old_ssd", 1, 2)
-	rows[2].AddRow("snapshots_old_ssd", nil).AddRow("gigabytes_unknown", 5).AddRow("unknown", 10)
-	rows[3].AddRow("t", "fast_ssd").AddRow("suffix", "ssd")
-	expectQuotaRows(mock, rows, true)
 	var logs bytes.Buffer
 	collector := NewQuotasCollector(db, slog.New(slog.NewTextHandler(&logs, nil)), resolver)
-	f := gatherQuotas(t, collector)
-	require.EqualValues(t, 1, quotaSample(t, f, "quota_up", nil))
-	require.EqualValues(t, 4, quotaSample(t, f, "quota_skipped_records", nil))
-	require.Contains(t, logs.String(), "unavailable or ambiguous volume type")
-	require.NotContains(t, logs.String(), "deleted")
-	require.EqualValues(t, 30*(1<<30), quotaSample(t, f, "volume_type_quota_bytes", map[string]string{"volume_type": "fast_ssd"}))
-	require.Len(t, f["openstack_cinder_volume_type_quota_gigabytes"].GetMetric(), 2)
-	for _, name := range []string{"volume_type_quota_volumes", "volume_type_quota_snapshots", "volume_type_quota_bytes", "volume_type_quota_in_use_bytes", "volume_type_quota_reserved_bytes", "volume_type_quota_gigabytes"} {
-		requireNoQuotaSample(t, f, name, map[string]string{"volume_type": "old_ssd"})
-		requireNoQuotaSample(t, f, name, map[string]string{"volume_type": "unknown"})
+	const reason = "unavailable or ambiguous volume type"
+	for range 2 {
+		rows := quotaRows()
+		rows[0].AddRow("p", "gigabytes_old_ssd", -2).AddRow("p", "gigabytes_fast_ssd", 30).
+			AddRow("p", "other_old_ssd", 12).AddRow("p", "snapshots", -3)
+		rows[1].AddRow("p", "volumes_old_ssd", 0, 0).AddRow("p", "backups_old_ssd", 1, 2).
+			AddRow("p", "volumes_ambiguous", 1, 2)
+		rows[2].AddRow("snapshots_old_ssd", nil).AddRow("gigabytes_unknown", 5).AddRow("unknown", 10)
+		rows[3].AddRow("t", "fast_ssd").AddRow("suffix", "ssd").
+			AddRow("a", "ambiguous").AddRow("b", "ambiguous")
+		expectQuotaRows(mock, rows, true)
+		logs.Reset()
+		f := gatherQuotas(t, collector)
+		require.EqualValues(t, 1, quotaSample(t, f, "quota_up", nil))
+		// Five unavailable rows (one also has an invalid limit), plus the invalid snapshots limit.
+		require.EqualValues(t, 6, quotaSample(t, f, "quota_skipped_records", nil))
+		require.Equal(t, 1, strings.Count(logs.String(), reason))
+		require.Contains(t, logs.String(), `level=WARN msg="Skipped Cinder quota records" service=cinder collector=quotas reason="`+reason+
+			`" count=5 volumes=2 snapshots=1 gigabytes=2`+"\n")
+		require.NotContains(t, logs.String(), `msg="Skipping Cinder quota record"`)
+		require.Contains(t, logs.String(), "duplicate active name")
+		require.Equal(t, 1, strings.Count(logs.String(), "project limit below -1"))
+		require.EqualValues(t, 30*(1<<30), quotaSample(t, f, "volume_type_quota_bytes", map[string]string{"volume_type": "fast_ssd"}))
+		require.Len(t, f["openstack_cinder_volume_type_quota_gigabytes"].GetMetric(), 2)
+		for _, name := range []string{"volume_type_quota_volumes", "volume_type_quota_snapshots", "volume_type_quota_bytes", "volume_type_quota_in_use_bytes", "volume_type_quota_reserved_bytes", "volume_type_quota_gigabytes"} {
+			requireNoQuotaSample(t, f, name, map[string]string{"volume_type": "old_ssd"})
+			requireNoQuotaSample(t, f, name, map[string]string{"volume_type": "unknown"})
+			requireNoQuotaSample(t, f, name, map[string]string{"volume_type": "ambiguous"})
+		}
 	}
 
 	expectQuotaRows(mock, quotaRows(), true)
+	logs.Reset()
 	next := gatherQuotas(t, collector)
 	require.EqualValues(t, 1, quotaSample(t, next, "quota_up", nil))
 	require.Zero(t, quotaSample(t, next, "quota_skipped_records", nil))
+	require.Empty(t, logs.String())
 }

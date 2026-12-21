@@ -234,6 +234,7 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	// Each source row is classified once, before resolving dependent samples.
 	skipped := 0
+	unavailableTypes := map[string]int{}
 	split := func(r string) (base, name string, known bool) {
 		if isProjectResource(r) {
 			return r, "", true
@@ -245,7 +246,7 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 			}
 			if !typeNames[name] {
 				skipped++
-				c.logger.Warn("Skipping Cinder quota record", "reason", "unavailable or ambiguous volume type", "resource", base)
+				unavailableTypes[base]++
 				return "", "", false
 			}
 			return base, name, true
@@ -464,6 +465,11 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 				}
 			}
 		}
+	}
+	volumes, snapshots, gigabytes := unavailableTypes["volumes"], unavailableTypes["snapshots"], unavailableTypes["gigabytes"]
+	if count := volumes + snapshots + gigabytes; count > 0 {
+		c.logger.Warn("Skipped Cinder quota records", "reason", "unavailable or ambiguous volume type",
+			"count", count, "volumes", volumes, "snapshots", snapshots, "gigabytes", gigabytes)
 	}
 	ch <- prometheus.MustNewConstMetric(quotaSkippedDesc, prometheus.GaugeValue, float64(skipped))
 	ch <- prometheus.MustNewConstMetric(quotaUpDesc, prometheus.GaugeValue, 1)
