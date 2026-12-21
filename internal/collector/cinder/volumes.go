@@ -19,20 +19,12 @@ var (
 		nil,
 	)
 
-	volumeBytesDesc = prometheus.NewDesc(
+	volumeSizeLabels = []string{"id", "name", "status", "availability_zone", "bootable", "tenant_id", "user_id", "volume_type", "server_id"}
+	volumeGbDesc     = prometheus.NewDesc(prometheus.BuildFQName(Namespace, Subsystem, "volume_gb"), "volume_gb", volumeSizeLabels, nil)
+	volumeBytesDesc  = prometheus.NewDesc(
 		prometheus.BuildFQName(Namespace, Subsystem, "volume_bytes"),
 		"Volume provisioned size in bytes (source GiB multiplied by 2^30).",
-		[]string{
-			"id",
-			"name",
-			"status",
-			"availability_zone",
-			"bootable",
-			"tenant_id",
-			"user_id",
-			"volume_type",
-			"server_id",
-		},
+		volumeSizeLabels,
 		nil,
 	)
 
@@ -89,6 +81,7 @@ func NewVolumesCollector(db *sql.DB, logger *slog.Logger) *VolumesCollector {
 
 func (c *VolumesCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- volumesDesc
+	ch <- volumeGbDesc
 	ch <- volumeBytesDesc
 	ch <- volumeStatusDesc
 	ch <- volumeStatusCounterDesc
@@ -132,10 +125,7 @@ func (c *VolumesCollector) Collect(ch chan<- prometheus.Metric) {
 	for _, volume := range volumes {
 		volume_status_counter[volume.Status.String]++
 
-		ch <- prometheus.MustNewConstMetric(
-			volumeBytesDesc,
-			prometheus.GaugeValue,
-			float64(volume.Size.Int32)*(1<<30),
+		labels := []string{
 			volume.ID,
 			volume.Name.String,
 			volume.Status.String,
@@ -145,7 +135,10 @@ func (c *VolumesCollector) Collect(ch chan<- prometheus.Metric) {
 			volume.UserID.String,
 			volume.VolumeType.String,
 			volume.ServerID.String,
-		)
+		}
+		size := float64(volume.Size.Int32)
+		ch <- prometheus.MustNewConstMetric(volumeGbDesc, prometheus.GaugeValue, size, labels...)
+		ch <- prometheus.MustNewConstMetric(volumeBytesDesc, prometheus.GaugeValue, size*(1<<30), labels...)
 
 		ch <- prometheus.MustNewConstMetric(
 			volumeStatusDesc,

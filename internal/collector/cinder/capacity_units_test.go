@@ -20,14 +20,27 @@ func TestQuotaCapacityBytes(t *testing.T) {
 			rows[3].AddRow("vt", "gold")
 			expectQuotaRows(mock, rows, true)
 			families := gatherQuotas(t, NewQuotasCollector(db, logger, resolver))
+			for _, name := range []string{"limits_volume_max_gb", "limits_volume_used_gb", "limits_backup_max_gb", "limits_backup_used_gb", "volume_type_quota_gigabytes"} {
+				f := families["openstack_cinder_"+name]
+				require.NotNil(t, f, name)
+				require.Equal(t, name, f.GetHelp())
+				require.Len(t, f.Metric, 1)
+				require.NotNil(t, f.Metric[0].Gauge)
+				labels := map[string]string{"tenant": "p", "tenant_id": "p"}
+				if name == "volume_type_quota_gigabytes" {
+					labels["volume_type"] = "gold"
+				}
+				require.Len(t, f.Metric[0].Label, len(labels))
+				require.EqualValues(t, raw, quotaSample(t, families, name, labels))
+			}
 			capacities := 0
 			for name, f := range families {
-				require.NotContains(t, name, "gigabytes")
-				require.False(t, strings.HasSuffix(name, "_gb"))
 				if !strings.HasSuffix(name, "_bytes") {
 					continue
 				}
 				capacities++
+				require.Len(t, f.Metric, 1)
+				require.NotNil(t, f.Metric[0].Gauge)
 				require.Contains(t, f.GetHelp(), "source GiB")
 				for _, m := range f.Metric {
 					labels := map[string]string{}

@@ -47,10 +47,26 @@ func newQuotaScope() *quotaScope {
 	return &quotaScope{limits: map[string]int32{}, usage: map[string]quotaValue{}, skipped: map[string]bool{}}
 }
 
+// Check after duplicate detection. A NULL or invalid override alone cannot
+// establish a project/type pair, but recorded zero accounting can.
+func (s *quotaScope) hasTypedData() bool {
+	for _, resource := range typedResources {
+		if s.skipped[resource] {
+			continue
+		}
+		limit, override := s.limits[resource]
+		_, recorded := s.usage[resource]
+		if recorded || (override && limit >= -1) {
+			return true
+		}
+	}
+	return false
+}
+
 type quotaMetric struct {
-	desc                  *prometheus.Desc
-	resource, measurement string
-	typed, capacity       bool
+	desc                       *prometheus.Desc
+	resource, measurement      string
+	typed, capacity, legacyGiB bool
 }
 
 func quotaMetrics() []quotaMetric {
@@ -67,7 +83,10 @@ func quotaMetrics() []quotaMetric {
 		if strings.HasSuffix(resource, "gigabytes") {
 			help = "Quota capacity in bytes (source GiB multiplied by 2^30); -1 means unlimited only for limits."
 		}
-		result = append(result, quotaMetric{prometheus.NewDesc(prometheus.BuildFQName(Namespace, Subsystem, name), help, labels, nil), resource, measurement, typed, capacity})
+		result = append(result, quotaMetric{
+			desc:     prometheus.NewDesc(prometheus.BuildFQName(Namespace, Subsystem, name), help, labels, nil),
+			resource: resource, measurement: measurement, typed: typed, capacity: capacity,
+		})
 	}
 	for _, r := range []string{"volumes", "snapshots", "backups", "groups", "per_volume_gigabytes"} {
 		add("quota_"+strings.ReplaceAll(r, "gigabytes", "bytes"), r, "states", false, false, true)
@@ -83,10 +102,28 @@ func quotaMetrics() []quotaMetric {
 	add("volume_type_quota_bytes", "gigabytes", "limit", true, true, false)
 	add("volume_type_quota_in_use_bytes", "gigabytes", "in_use", true, true, false)
 	add("volume_type_quota_reserved_bytes", "gigabytes", "reserved", true, true, false)
+
+	// Deprecated GiB gauges retain their original HELP and omit domain_id.
+	addLegacy := func(name, resource, measurement string, typed bool) {
+		labels := []string{"tenant", "tenant_id"}
+		if typed {
+			labels = append(labels, "volume_type")
+		}
+		result = append(result, quotaMetric{
+			desc:     prometheus.NewDesc(prometheus.BuildFQName(Namespace, Subsystem, name), name, labels, nil),
+			resource: resource, measurement: measurement, typed: typed, capacity: true, legacyGiB: true,
+		})
+	}
+	addLegacy("limits_volume_max_gb", "gigabytes", "limit", false)
+	addLegacy("limits_volume_used_gb", "gigabytes", "in_use", false)
+	addLegacy("limits_backup_max_gb", "backup_gigabytes", "limit", false)
+	addLegacy("limits_backup_used_gb", "backup_gigabytes", "in_use", false)
+	addLegacy("volume_type_quota_gigabytes", "gigabytes", "limit", true)
 	return result
 }
 
 var cinderQuotaMetrics = quotaMetrics()
+var quotaSkippedDesc = prometheus.NewDesc(prometheus.BuildFQName(Namespace, Subsystem, "quota_skipped_records"), "Recognized project limits below -1 and typed quota records without a unique active volume type in this successful scrape.", nil, nil)
 var quotaUpDesc = prometheus.NewDesc(prometheus.BuildFQName(Namespace, Subsystem, "quota_up"), "Whether Cinder quota collection succeeded (1) or failed (0).", nil, nil)
 
 // QuotasCollector reports DbQuotaDriver accounting, never rebuilt object counts.
@@ -121,6 +158,7 @@ func NewQuotasCollector(db *sql.DB, logger *slog.Logger, resolver *project.Resol
 
 func (c *QuotasCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- quotaUpDesc
+	ch <- quotaSkippedDesc
 	for _, m := range cinderQuotaMetrics {
 		if !c.limitsOnly || m.capacity {
 			ch <- m.desc
@@ -194,15 +232,23 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		}
 		typeNames[name] = true
 	}
+	// Each source row is classified once, before resolving dependent samples.
+	skipped := 0
 	split := func(r string) (base, name string, known bool) {
 		if isProjectResource(r) {
 			return r, "", true
 		}
 		for _, base := range typedResources {
-			prefix := base + "_"
-			if strings.HasPrefix(r, prefix) && typeNames[strings.TrimPrefix(r, prefix)] {
-				return base, strings.TrimPrefix(r, prefix), true
+			name, typed := strings.CutPrefix(r, base+"_")
+			if !typed || name == "" {
+				continue
 			}
+			if !typeNames[name] {
+				skipped++
+				c.logger.Warn("Skipping Cinder quota record", "reason", "unavailable or ambiguous volume type", "resource", base)
+				return "", "", false
+			}
+			return base, name, true
 		}
 		return "", "", false
 	}
@@ -274,6 +320,10 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 			continue
 		}
 		scope := ensure(row.ProjectID.String, name)
+		if row.HardLimit.Valid && row.HardLimit.Int32 < -1 {
+			skipped++
+			c.logger.Warn("Skipping Cinder quota limit", "reason", "project limit below -1", "project_id", row.ProjectID.String, "resource", row.Resource)
+		}
 		key := [2]string{row.ProjectID.String, row.Resource}
 		if seenLimits[key] {
 			scope.skipped[base] = true
@@ -287,10 +337,7 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		if !row.HardLimit.Valid {
 			continue
 		}
-		if row.HardLimit.Int32 < -1 {
-			c.fail(ch, "validate limit", &quotaValidationError{reason: "invalid recorded limit"})
-			return
-		}
+		// Keep even an invalid override so it cannot fall back to a default.
 		scope.limits[base] = row.HardLimit.Int32
 	}
 	for _, row := range usage {
@@ -319,13 +366,16 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 			ensure(pid, "")
 		}
 	}
-	labels := func(pid string) []string {
+	labels := func(pid string, legacy bool) []string {
 		name, domain := pid, ""
 		if info, ok := metadata[pid]; ok {
-			if info.Name != "" {
+			if legacy || info.Name != "" {
 				name = info.Name
 			}
 			domain = info.DomainID
+		}
+		if legacy {
+			return []string{name, pid}
 		}
 		return []string{name, pid, domain}
 	}
@@ -343,23 +393,24 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		if scope != nil {
 			if limit, ok := scope.limits[m.resource]; ok {
 				v.limit = limit
-				limitKnown = true
+				limitKnown = limit >= -1
 			}
 			u := scope.usage[m.resource]
 			v.inUse = u.inUse
 			v.reserved = u.reserved
 		}
-		l := labels(pid)
+		l := labels(pid, m.legacyGiB)
 		if m.typed {
 			l = append(l, name)
 		}
 		// Invalid shared defaults suppress only dependent limits. Accounting
 		// and explicit project overrides remain independently meaningful.
-		if !limitKnown && (m.measurement == "limit" || m.measurement == "states") {
+		if !limitKnown && v.limit >= -1 && (m.measurement == "limit" || m.measurement == "states") {
 			c.logger.Warn("Skipping Cinder quota limit", "operation", "resolve limit", "reason", "invalid shared default", "project_id", pid, "resource", key)
 		}
 		send := func(value int32, state string) {
-			if !limitKnown && (m.measurement == "limit" || state == "limit") {
+			isLimit := m.measurement == "limit" || state == "limit"
+			if !limitKnown && isLimit {
 				return
 			}
 			values := append([]string(nil), l...)
@@ -367,7 +418,7 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 				values = append(values, state)
 			}
 			sample := float64(value)
-			if strings.HasSuffix(m.resource, "gigabytes") && (value != -1 || (m.measurement != "limit" && state != "limit")) {
+			if !m.legacyGiB && strings.HasSuffix(m.resource, "gigabytes") && (!isLimit || value != -1) {
 				sample *= 1 << 30
 			}
 			ch <- prometheus.MustNewConstMetric(m.desc, prometheus.GaugeValue, sample, values...)
@@ -397,9 +448,8 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 			}
 			continue
 		}
-		if m.resource == "gigabytes" && m.measurement == "limit" {
-			// Preserve the legacy project's active-type limit series contract. New
-			// measurements are restricted to scopes observed in limits or usage.
+		if m.legacyGiB {
+			// Only the deprecated type limit covers every project and active type.
 			for pid := range projects {
 				for name := range typeNames {
 					emit(m, pid, name, typed[pid][name])
@@ -408,10 +458,13 @@ func (c *QuotasCollector) Collect(ch chan<- prometheus.Metric) {
 		} else {
 			for pid, scopes := range typed {
 				for name, scope := range scopes {
-					emit(m, pid, name, scope)
+					if scope.hasTypedData() {
+						emit(m, pid, name, scope)
+					}
 				}
 			}
 		}
 	}
+	ch <- prometheus.MustNewConstMetric(quotaSkippedDesc, prometheus.GaugeValue, float64(skipped))
 	ch <- prometheus.MustNewConstMetric(quotaUpDesc, prometheus.GaugeValue, 1)
 }

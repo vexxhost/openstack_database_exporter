@@ -72,6 +72,7 @@ func quotaSample(t *testing.T, f map[string]*dto.MetricFamily, name string, labe
 		}
 	}
 	require.Len(t, found, 1, "%s %v", name, labels)
+	require.NotNil(t, found[0].Gauge, name)
 	return found[0].GetGauge().GetValue()
 }
 func newQuotaTest(t *testing.T) (*sql.DB, sqlmock.Sqlmock, *slog.Logger, *project.Resolver) {
@@ -89,19 +90,25 @@ func newQuotaTest(t *testing.T) (*sql.DB, sqlmock.Sqlmock, *slog.Logger, *projec
 	return db, mock, logger, project.NewResolver(logger, nil, 0)
 }
 
-func TestQuotasAccountingAndPrecedence(t *testing.T) {
-	db, mock, logger, _ := newQuotaTest(t)
+func quotaProjectResolver(t *testing.T, logger *slog.Logger) *project.Resolver {
+	t.Helper()
 	// Resolver reads project metadata once; a missing project must retain ID labels.
 	kdb, kmock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer func() {
+	t.Cleanup(func() {
+		require.NoError(t, kmock.ExpectationsWereMet())
 		kmock.ExpectClose()
 		if err := kdb.Close(); err != nil {
 			t.Errorf("close kdb: %v", err)
 		}
-	}()
+	})
 	kmock.ExpectQuery(regexp.QuoteMeta(keystonedb.ListProjects)).WillReturnRows(sqlmock.NewRows([]string{"id", "name", "description", "enabled", "domain_id", "parent_id", "is_domain", "tags"}).AddRow("p", "project", "", true, "partner", "", false, "").AddRow("idle", "idle-project", "", true, "partner", "", false, ""))
-	resolver := project.NewResolver(logger, keystonedb.New(kdb), time.Hour)
+	return project.NewResolver(logger, keystonedb.New(kdb), time.Hour)
+}
+
+func TestQuotasAccountingAndPrecedence(t *testing.T) {
+	db, mock, logger, _ := newQuotaTest(t)
+	resolver := quotaProjectResolver(t, logger)
 	rows := quotaRows()
 	rows[0].AddRow("p", "volumes", 0).AddRow("p", "snapshots", -1).AddRow("p", "gigabytes", 200).AddRow("p", "gigabytes_fast_ssd", 30).AddRow("typed-only", "volumes_fast_ssd", 8)
 	for i, r := range []string{"volumes", "snapshots", "backups", "groups", "gigabytes", "backup_gigabytes"} {
@@ -117,7 +124,11 @@ func TestQuotasAccountingAndPrecedence(t *testing.T) {
 	collector := NewQuotasCollector(db, logger, resolver, QuotaOptions{Defaults: defaults})
 	defaults.Limits["backups"] = 999 // Constructor owns a copy.
 	f := gatherQuotas(t, collector)
-	require.Len(t, f, 17)
+	require.Len(t, f, 23)
+	require.Zero(t, quotaSample(t, f, "quota_skipped_records", nil))
+	require.Empty(t, f["openstack_cinder_quota_skipped_records"].Metric[0].Label)
+	require.EqualValues(t, 400, quotaSample(t, f, "limits_volume_max_gb", map[string]string{"tenant_id": "idle", "tenant": "idle-project"}))
+	require.EqualValues(t, 30, quotaSample(t, f, "volume_type_quota_gigabytes", map[string]string{"tenant_id": "p", "tenant": "project", "volume_type": "fast_ssd"}))
 	// Assert every quota family, gauge type, complete label set and state contract.
 	for _, contract := range []struct {
 		name          string
@@ -187,8 +198,8 @@ func TestQuotasAccountingAndPrecedence(t *testing.T) {
 	require.EqualValues(t, 13, quotaSample(t, f, "volume_type_quota_snapshots", map[string]string{"tenant_id": "p", "volume_type": "fast_ssd", "type": "limit"}))
 	require.EqualValues(t, 8, quotaSample(t, f, "volume_type_quota_volumes", map[string]string{"tenant_id": "typed-only", "type": "limit"}))
 	require.Len(t, f["openstack_cinder_volume_type_quota_volumes"].Metric, 6) // two observed scopes, not P*T.
-	require.Len(t, f["openstack_cinder_volume_type_quota_bytes"].Metric, 8)   // legacy limits P*T retained.
-	require.NoError(t, kmock.ExpectationsWereMet())
+	require.Len(t, f["openstack_cinder_volume_type_quota_bytes"].Metric, 2)
+	require.Len(t, f["openstack_cinder_volume_type_quota_gigabytes"].Metric, 8) // legacy limits P*T retained.
 }
 
 func TestQuotasDisableClassAndIgnoreInactiveTypes(t *testing.T) {
@@ -207,10 +218,9 @@ func TestQuotasDisableClassAndIgnoreInactiveTypes(t *testing.T) {
 
 func TestQuotasRejectAmbiguousAccounting(t *testing.T) {
 	tests := map[string]func([]*sqlmock.Rows){
-		"invalid negative limit": func(r []*sqlmock.Rows) { r[0].AddRow("p", "volumes", -2) },
-		"empty project":          func(r []*sqlmock.Rows) { r[1].AddRow("", "volumes", 1, 1) },
-		"null project":           func(r []*sqlmock.Rows) { r[0].AddRow(nil, "volumes", 1) },
-		"null resource":          func(r []*sqlmock.Rows) { r[1].AddRow("p", nil, 1, 1) },
+		"empty project": func(r []*sqlmock.Rows) { r[1].AddRow("", "volumes", 1, 1) },
+		"null project":  func(r []*sqlmock.Rows) { r[0].AddRow(nil, "volumes", 1) },
+		"null resource": func(r []*sqlmock.Rows) { r[1].AddRow("p", nil, 1, 1) },
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -264,11 +274,13 @@ func TestQuotasNullProjectLimitInherits(t *testing.T) {
 	db, mock, logger, resolver := newQuotaTest(t)
 	rows := quotaRows()
 	rows[0].AddRow("p", "volumes", nil).AddRow("p", "gigabytes", nil).AddRow("p", "volumes_fast_ssd", nil)
+	rows[1].AddRow("p", "snapshots_fast_ssd", 0, 0)
 	rows[2].AddRow("volumes", 23).AddRow("gigabytes", 321).AddRow("volumes_fast_ssd", 4)
 	rows[3].AddRow("t", "fast_ssd")
 	expectQuotaRows(mock, rows, true)
 	f := gatherQuotas(t, NewQuotasCollector(db, logger, resolver))
 	require.EqualValues(t, 23, quotaSample(t, f, "quota_volumes", map[string]string{"type": "limit"}))
+	require.EqualValues(t, 321, quotaSample(t, f, "limits_volume_max_gb", nil))
 	require.EqualValues(t, 321*(1<<30), quotaSample(t, f, "limits_volume_max_bytes", nil))
 	require.EqualValues(t, 4, quotaSample(t, f, "volume_type_quota_volumes", map[string]string{"type": "limit"}))
 }
@@ -366,8 +378,8 @@ func TestQuotasDuplicateRowsIsolateResource(t *testing.T) {
 				require.EqualValues(t, 50*(1<<30), quotaSample(t, f, "volume_type_quota_bytes", map[string]string{"tenant_id": "healthy", "volume_type": "fast_ssd"}))
 				names := map[string][]string{
 					"volumes":            {"quota_volumes"},
-					"gigabytes":          {"limits_volume_max_bytes", "limits_volume_used_bytes", "limits_volume_reserved_bytes"},
-					"gigabytes_fast_ssd": {"volume_type_quota_bytes", "volume_type_quota_in_use_bytes", "volume_type_quota_reserved_bytes"},
+					"gigabytes":          {"limits_volume_max_bytes", "limits_volume_used_bytes", "limits_volume_reserved_bytes", "limits_volume_max_gb", "limits_volume_used_gb"},
+					"gigabytes_fast_ssd": {"volume_type_quota_bytes", "volume_type_quota_in_use_bytes", "volume_type_quota_reserved_bytes", "volume_type_quota_gigabytes"},
 				}
 				for _, name := range names[resource] {
 					for _, metric := range f["openstack_cinder_"+name].Metric {
@@ -387,4 +399,55 @@ func TestQuotasDuplicateRowsIsolateResource(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestQuotaCoverage(t *testing.T) {
+	db, mock, logger, _ := newQuotaTest(t)
+	resolver := quotaProjectResolver(t, logger)
+	rows := quotaRows()
+	rows[0].AddRow("p", "gigabytes_fast_ssd", 0).AddRow("p", "gigabytes_gold", -1).
+		AddRow("inherits", "gigabytes_gold", nil).AddRow("p", "volumes_missing", 5)
+	rows[1].AddRow("usage-only", "snapshots_fast_ssd", 0, 0).AddRow("p", "volumes_ambiguous", 5, 2)
+	rows[2].AddRow("gigabytes_gold", 42).AddRow("gigabytes_cold", 10)
+	rows[3].AddRow("a", "fast_ssd").AddRow("b", "gold").AddRow("c", "cold").
+		AddRow("d", "ambiguous").AddRow("e", "ambiguous")
+	expectQuotaRows(mock, rows, true)
+	f := gatherQuotas(t, NewQuotasCollector(db, logger, resolver))
+
+	projects := []string{"p", "idle", "inherits", "usage-only"}
+	for _, pid := range projects {
+		labels := map[string]string{"tenant_id": pid}
+		for _, name := range []string{"limits_volume_max_bytes", "limits_backup_max_bytes"} {
+			require.EqualValues(t, 1000*(1<<30), quotaSample(t, f, name, labels))
+		}
+		labels["type"] = "limit"
+		require.EqualValues(t, 10, quotaSample(t, f, "quota_volumes", labels))
+		for _, name := range []string{"fast_ssd", "gold", "cold"} {
+			quotaSample(t, f, "volume_type_quota_gigabytes", map[string]string{"tenant_id": pid, "volume_type": name})
+		}
+	}
+	require.Len(t, f["openstack_cinder_volume_type_quota_gigabytes"].GetMetric(), 12)
+	require.EqualValues(t, 42, quotaSample(t, f, "volume_type_quota_gigabytes", map[string]string{"tenant_id": "inherits", "volume_type": "gold"}))
+	require.EqualValues(t, 10, quotaSample(t, f, "volume_type_quota_gigabytes", map[string]string{"tenant_id": "idle", "volume_type": "cold"}))
+
+	// Exact lengths plus one match per expected identity exclude all other pairs.
+	for _, pair := range []struct {
+		pid, name string
+		limit     float64
+	}{{"p", "fast_ssd", 0}, {"p", "gold", -1}, {"usage-only", "fast_ssd", -1}} {
+		labels := map[string]string{"tenant_id": pair.pid, "volume_type": pair.name}
+		require.Equal(t, pair.limit, quotaSample(t, f, "volume_type_quota_bytes", labels))
+		for _, name := range []string{"volume_type_quota_bytes", "volume_type_quota_in_use_bytes", "volume_type_quota_reserved_bytes"} {
+			require.Len(t, f["openstack_cinder_"+name].GetMetric(), 3, name)
+			quotaSample(t, f, name, labels)
+		}
+		for _, name := range []string{"volume_type_quota_volumes", "volume_type_quota_snapshots"} {
+			require.Len(t, f["openstack_cinder_"+name].GetMetric(), 9, name)
+			for _, state := range []string{"limit", "in_use", "reserved"} {
+				labels["type"] = state
+				quotaSample(t, f, name, labels)
+			}
+		}
+	}
+	require.EqualValues(t, 2, quotaSample(t, f, "quota_skipped_records", nil))
 }

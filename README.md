@@ -154,8 +154,10 @@ released in openstackdb v0.4.0, which this module requires.
 Cinder quota collection uses SELECT-only `openstackdb` repository reads. Supply
 Cinder and Keystone database URLs with read-only credentials for project names
 and `domain_id` labels. Without Keystone metadata, `tenant` falls back to
-the project ID and `domain_id` is empty. All DB-discovered projects, including
-usage-only projects, and cached Keystone projects are included.
+the project ID and `domain_id` is empty. Project-level quotas cover all projects
+discovered through recognized limits, usage or cached Keystone metadata. This
+includes idle projects, projects using defaults and usage-only projects, even
+when they have no current volumes.
 
 Set `--cinder.quota-query-timeout` / `CINDER_QUOTA_QUERY_TIMEOUT` (default `5s`)
 shorter than the scrape timeout. All quota SQL reads share this deadline.
@@ -165,6 +167,19 @@ are logged and omitted as described below. Database query failures, timeouts,
 and unrecoverable global errors fail closed: quota_up is 0 with no quota data.
 The existing `openstack_cinder_up` inventory health gauge remains separate.
 The existing resolver's Keystone refresh is separate from this SQL deadline.
+
+On each successful scrape, the unlabeled `openstack_cinder_quota_skipped_records`
+gauge counts each of the following source rows once, including rows with
+multiple problems.
+
+- Recognized project quota rows with a stored limit below -1.
+- Project limit, usage and enabled default-class rows with a `volumes_`,
+  `snapshots_` or `gigabytes_` prefix and a nonempty type name that cannot
+  be matched to exactly one active type. The type may be missing or ambiguous.
+
+The gauge excludes unrelated resources, type registry rows, and other errors
+such as duplicates or malformed shared defaults alone. It is zero when neither
+condition occurs and absent on fatal failure. Check logs for other omissions.
 
 Add a complete `cinder` section to `--quota.defaults-file` / `QUOTA_DEFAULTS_FILE`:
 
@@ -194,10 +209,9 @@ aggregate project limit. Request-context custom quota classes and alternative
 quota drivers cannot be inferred from the database; this collector models the
 standard DbQuotaDriver with no custom request-context quota class.
 
-All quota data has `tenant,tenant_id,domain_id`; type data also has `volume_type`
-(the full type name). **Compatibility:** `domain_id` is added to existing Cinder
-quota/capacity metrics, preserving `tenant` and `tenant_id`; inventory labels are
-unchanged. The metric families below have the `openstack_cinder_` prefix:
+The following quota families use the `openstack_cinder_` prefix and labels
+`tenant,tenant_id,domain_id`. Type-specific families also use `volume_type`
+with the full name, including underscores.
 
 | Families | Measurements |
 | --- | --- |
@@ -209,13 +223,17 @@ unchanged. The metric families below have the `openstack_cinder_` prefix:
 | `volume_type_quota_bytes` | Type byte limit |
 | `volume_type_quota_in_use_bytes`, `volume_type_quota_reserved_bytes` | Type byte usage and reservations |
 
-No duplicate project capacity quota families are emitted. New type measurements
-cover project/type scopes observed in active overrides or accounting; only the
-existing type gigabyte limit preserves its legacy project × active-type series.
-For P projects, T active types and S observed project/type scopes, the maximum
-series count is `19P + P*T + 8S + 1`. Active type names are resolved without
-splitting underscores; deleted types are excluded. No type ID label is added,
-which preserves the existing type identity label contract.
+All five preferred type families cover only project/type pairs with a valid
+explicit override or recorded accounting for a unique active type. Zero and
+unlimited overrides and recorded zeros qualify. Shared defaults and NULL
+overrides alone do not. A missing series may indicate inheritance without
+project-specific records, an unavailable type or invalid data. Do not assume
+zero. Only the deprecated `volume_type_quota_gigabytes` still covers every
+project × active type, subject to the same validity checks.
+
+For P projects, T unique active types and S qualifying pairs, the preferred
+quota families emit up to `19P + 9S` series. Temporary GiB gauges add up to
+`4P + P*T`, plus two separate health and diagnostic series per successful scrape.
 
 Usage and reservations are the recorded enforcement accounting, not physical
 backend consumption. Aggregate bytes normally include volumes **and**
@@ -233,8 +251,9 @@ NULL/empty volume-type names and duplicate active names omit the affected types.
 No ambiguous record is selected and no invalid limit is replaced by zero or a
 configuration fallback. Duplicate project/resource limits or usage omit only the
 affected scope; other valid metrics remain available. Negative `in_use` and
-`reserved` counters remain signed and capacity values scale to bytes. Malformed project identities and
-project limits below -1 still fail collection.
+`reserved` counters remain signed and capacity values scale to bytes. A stored
+project limit below -1 suppresses that limit in both units. Independent usage
+and reservations remain available. Malformed project identities still fail collection.
 Active rows use Cinder's Boolean `deleted=0`.
 
 For alerts, use `(in_use + reserved) / limit` only for positive finite limits,
@@ -253,13 +272,14 @@ the behavior above follows that path. Quota values are never repaired.
 
 ### Cinder capacity migration
 
-This change removes six existing capacity family names without aliases or dual
-emission. Update dashboards, recording rules and alerts to the following names.
-All numeric capacities use bytes: source GiB × 1073741824 (2^30). Conversion
-uses floating point before multiplication. Only unlimited quota **limits** retain
-`-1`; signed usage, reservations and inventory values scale normally.
+The exporter temporarily emits each deprecated GiB gauge alongside its preferred
+byte gauge. The intended transition lasts one upstream release, subject to
+VEXXHOST's release strategy. Migrate dashboards, rules and thresholds to bytes
+and avoid summing both representations. Multiply GiB by 1073741824 (2^30).
+Only unlimited quota **limits** retain `-1`. Signed usage, reservations and
+inventory values scale normally.
 
-| Previous family | Byte family |
+| Deprecated GiB gauge | Preferred byte gauge |
 | --- | --- |
 | `openstack_cinder_limits_volume_max_gb` | `openstack_cinder_limits_volume_max_bytes` |
 | `openstack_cinder_limits_volume_used_gb` | `openstack_cinder_limits_volume_used_bytes` |
@@ -268,8 +288,16 @@ uses floating point before multiplication. Only unlimited quota **limits** retai
 | `openstack_cinder_volume_type_quota_gigabytes` | `openstack_cinder_volume_type_quota_bytes` |
 | `openstack_cinder_volume_gb` | `openstack_cinder_volume_bytes` |
 
-The first five families also gain `domain_id` alongside their existing identity
-labels. This changes series identity; adjust aggregations and joins accordingly.
+The four legacy project gauges keep `tenant,tenant_id`. The legacy type gauge
+adds only `volume_type`. Their byte replacements add `domain_id`, so adjust
+joins and aggregations. The type byte limit also has the sparse coverage above.
+Both inventory gauges keep `id,name,status,availability_zone,bootable,tenant_id,user_id,volume_type,server_id`.
+
+Both units use the same corrected accounting. Historical fixed fallbacks of
+1000 GiB for projects and -1 for types gave way to the precedence rules above.
+NULL project limits now inherit instead of reading as zero. Invalid or
+ambiguous data can leave gaps in both representations.
+
 The new capacity families `openstack_cinder_limits_volume_reserved_bytes`,
 `openstack_cinder_limits_backup_reserved_bytes`,
 `openstack_cinder_quota_per_volume_bytes`,

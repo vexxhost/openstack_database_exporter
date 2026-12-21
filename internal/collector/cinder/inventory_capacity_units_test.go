@@ -36,13 +36,18 @@ func TestInventoryCapacityBytes(t *testing.T) {
 			for _, f := range families {
 				name := f.GetName()
 				seen[name] = true
-				require.NotEqual(t, "openstack_cinder_volume_gb", name)
-				if name == "openstack_cinder_volume_bytes" {
+				if name == "openstack_cinder_volume_bytes" || name == "openstack_cinder_volume_gb" {
 					require.Len(t, f.Metric, 1)
-					require.Contains(t, f.GetHelp(), "GiB")
+					want := float64(raw)
+					if name == "openstack_cinder_volume_gb" {
+						require.Equal(t, "volume_gb", f.GetHelp())
+					} else {
+						require.Contains(t, f.GetHelp(), "GiB")
+						want *= 1 << 30
+					}
 					m := f.Metric[0]
 					require.NotNil(t, m.Gauge)
-					require.Equal(t, float64(raw)*(1<<30), m.GetGauge().GetValue())
+					require.Equal(t, want, m.GetGauge().GetValue())
 					labels := map[string]string{}
 					for _, l := range m.Label {
 						labels[l.GetName()] = l.GetValue()
@@ -61,6 +66,7 @@ func TestInventoryCapacityBytes(t *testing.T) {
 					require.EqualValues(t, 1, f.Metric[0].GetGauge().GetValue())
 				}
 			}
+			require.True(t, seen["openstack_cinder_volume_gb"])
 			require.True(t, seen["openstack_cinder_volume_bytes"])
 			require.True(t, seen["openstack_cinder_volume_status"])
 			require.True(t, seen["openstack_cinder_volumes"])

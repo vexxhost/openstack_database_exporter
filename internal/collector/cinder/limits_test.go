@@ -20,5 +20,12 @@ func TestLimitsCollectorCompatibility(t *testing.T) {
 	} {
 		require.Equal(t, value*(1<<30), quotaSample(t, f, name, map[string]string{"tenant": "p", "tenant_id": "p", "domain_id": ""}))
 	}
+	for name, value := range map[string]float64{
+		"limits_volume_max_gb": 1000, "limits_volume_used_gb": 250,
+		"limits_backup_max_gb": 1000, "limits_backup_used_gb": 50, "volume_type_quota_gigabytes": 300,
+	} {
+		require.Equal(t, value, quotaSample(t, f, name, map[string]string{"tenant": "p", "tenant_id": "p"}))
+	}
+	require.Len(t, f, 16) // Nine byte gauges, five GiB gauges and two diagnostics.
 	require.NotContains(t, f, "openstack_cinder_quota_volumes")
 }

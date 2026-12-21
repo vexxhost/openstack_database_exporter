@@ -410,6 +410,19 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 		}
 	}
 	assertCinderSample("quota_up", nil, 1)
+	assertCinderSample("quota_skipped_records", nil, 0)
+	legacy := map[string]string{"tenant": "test-project-1", "tenant_id": "proj-001"}
+	assertCinderSample("limits_volume_max_gb", legacy, 1000)
+	assertCinderSample("limits_volume_used_gb", legacy, 250)
+	assertCinderSample("limits_backup_max_gb", legacy, 80)
+	assertCinderSample("limits_backup_used_gb", legacy, 6)
+	legacy["volume_type"] = "fast_ssd"
+	assertCinderSample("volume_type_quota_gigabytes", legacy, 30)
+	legacy["volume_type"] = "SSD"
+	assertCinderSample("volume_type_quota_gigabytes", legacy, -1)
+	if got := len(families["openstack_cinder_volume_type_quota_bytes"].GetMetric()); got != 1 {
+		t.Errorf("got %d Cinder type byte limits, want only proj-001/fast_ssd", got)
+	}
 	for _, quota := range []struct {
 		name                   string
 		typed, states          bool
@@ -459,26 +472,22 @@ func TestIntegration_E2E_FullExporter(t *testing.T) {
 		}
 		assertCinderSample("quota_backups", labels, usage)
 	}
-	assertCinderSample("volume_bytes", map[string]string{
+	volume1 := map[string]string{
 		"id": "vol-001", "name": "boot-vol", "status": "in-use", "availability_zone": "nova",
 		"bootable": "true", "tenant_id": "proj-001", "user_id": "user-001", "volume_type": "SSD", "server_id": "server-001",
-	}, 40*(1<<30))
-	assertCinderSample("volume_bytes", map[string]string{
+	}
+	assertCinderSample("volume_bytes", volume1, 40*(1<<30))
+	assertCinderSample("volume_gb", volume1, 40)
+	volume2 := map[string]string{
 		"id": "vol-002", "name": "data-vol", "status": "available", "availability_zone": "nova",
 		"bootable": "false", "tenant_id": "proj-001", "user_id": "user-001", "volume_type": "SSD", "server_id": "",
-	}, 100*(1<<30))
+	}
+	assertCinderSample("volume_bytes", volume2, 100*(1<<30))
+	assertCinderSample("volume_gb", volume2, 100)
 	assertCinderSample("volume_status", map[string]string{
 		"id": "vol-001", "name": "boot-vol", "status": "in-use", "bootable": "true", "tenant_id": "proj-001",
 		"size": "40", "volume_type": "SSD", "server_id": "server-001",
 	}, 5)
-	for _, retired := range []string{
-		"volume_gb", "limits_volume_max_gb", "limits_volume_used_gb", "limits_backup_max_gb",
-		"limits_backup_used_gb", "volume_type_quota_gigabytes",
-	} {
-		if _, exists := families["openstack_cinder_"+retired]; exists {
-			t.Errorf("retired Cinder metric %s remains", retired)
-		}
-	}
 
 	// Designate
 	assertGaugeValue(t, families, "openstack_designate_zones", 1)
