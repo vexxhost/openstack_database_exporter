@@ -202,16 +202,19 @@ usage-only, override-only, idle and default-only projects. Configure Keystone
 to discover idle projects and resolve project names and domains. Without
 metadata, the owner ID becomes `tenant` and `domain_id` is empty.
 
-Share-type quotas cover only project/type pairs with a valid explicit limit or
-at least one complete accounting row for a supported resource. Zero and
-unlimited limits qualify. A row with zero usage and zero reservations also
-qualifies because it records accounting for that pair. Defaults, NULL-only
-overrides and invalid-only records never establish a typed scope. Within a
-qualifying pair, each limit and accounting component follows the rules above.
+Share-type quotas cover project/type pairs with a valid explicit limit or at
+least one independently trustworthy recorded accounting component for a
+supported resource after aggregation. Zero and unlimited limits qualify.
+Recorded zero usage or reservations also qualify when that component is
+complete. Defaults, NULL-only overrides, accounting with no trustworthy
+components and zeros inferred from missing rows cannot establish a typed
+scope. Within a qualifying pair, each limit and component follows the rules
+above.
 A missing type-specific sample can mean no qualifying records exist for that
 pair or that a component was omitted as invalid. Treat usage as zero only
-when the sample reports zero. A valid `share_type` ID still identifies its type when the
-joined name is NULL or empty. Untyped usage belongs to project accounting.
+when the sample reports zero. A valid `share_type` ID still identifies its
+type when the joined name is NULL or empty. Untyped usage belongs to project
+accounting.
 
 Use the existing `--quota.defaults-file` / `QUOTA_DEFAULTS_FILE` for effective
 Manila `[quota]` settings. Source capacity settings remain in GiB:
@@ -289,6 +292,12 @@ one representative instance, with the replication-change/reverting exception
 and instance ID tie-breaking. Status, type and availability zone come from that
 same instance; missing instances leave that metadata empty. Status and count
 metric names and label keys remain unchanged. The `size` label remains in GiB.
+
+Historical inventory could report multiple instances of one logical share,
+particularly during migrations. The current collector counts each logical
+share once and uses representative instance metadata. This intentional
+accounting correction applies to both capacity gauges and the existing
+inventory counters, so historical capacity sums and share counts may decrease.
 
 The deprecated inventory gauge `openstack_sharev2_share_gb` reports capacity
 in GiB. Its preferred replacement, `openstack_sharev2_share_bytes`, reports

@@ -295,7 +295,10 @@ func TestHybridQuotaCoverage(t *testing.T) {
 	t.Logf("project quota series=%d, share-type quota series=%d, total quota series=%d, legacy inventory series=%d",
 		projectSeries, typeSeries, projectSeries+typeSeries, legacySeries)
 	require.Equal(t, map[string]int{"idle": 34, "default-only": 34, "p1": 34, "p2": 34}, projectCounts)
-	require.Equal(t, map[[2]string]int{{"p1", "gold"}: 17, {"p1", "silver"}: 18, {"p1", "usage"}: 17, {"p2", "unnamed"}: 18}, typeCounts)
+	require.Equal(t, map[[2]string]int{
+		{"p1", "gold"}: 17, {"p1", "silver"}: 18, {"p1", "usage"}: 17, {"p2", "unnamed"}: 18,
+		{"p1", "partial-accounting"}: 17,
+	}, typeCounts)
 	require.Equal(t, 2, legacySeries)
 	requireQuotaSamples(t, samples, map[string]float64{
 		"quota_up///": 1, "quota_skipped_records///": 8,
@@ -304,11 +307,152 @@ func TestHybridQuotaCoverage(t *testing.T) {
 		"quota_shares/p2//in_use": 0, "quota_shares/p2//reserved": 0,
 		"share_type_quota_shares/p1/gold/limit": 0, "share_type_quota_shares/p1/silver/limit": -1,
 		"share_type_quota_shares/p1/usage/limit": 20, "share_type_quota_shares/p1/usage/reserved": 1,
-		"share_type_quota_shares/p2/unnamed/limit":  80,
-		"share_type_quota_shares/p2/unnamed/in_use": 0, "share_type_quota_shares/p2/unnamed/reserved": 0,
+		"share_type_quota_shares/p1/partial-accounting/in_use": 3,
+		"share_type_quota_shares/p2/unnamed/limit":             80,
+		"share_type_quota_shares/p2/unnamed/in_use":            0, "share_type_quota_shares/p2/unnamed/reserved": 0,
 	})
 	require.NotContains(t, samples, "share_type_quota_snapshots/p1/gold/limit")
 	require.NotContains(t, samples, "share_type_quota_shares/p1/usage/in_use")
+	require.NotContains(t, samples, "share_type_quota_shares/p1/partial-accounting/reserved")
+}
+
+func TestShareTypeQuotaPartialAccounting(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		name          string
+		usage, limits [][]driver.Value
+		skipped       int
+		qualifies     bool
+		values        map[string]float64
+		omitted       []string
+	}{
+		{
+			name: "in use only", usage: [][]driver.Value{{"shares", 3, nil}}, skipped: 1, qualifies: true,
+			values: map[string]float64{"shares/in_use": 3}, omitted: []string{"shares/reserved"},
+		},
+		{
+			name: "reserved only", usage: [][]driver.Value{{"shares", nil, 2}}, skipped: 1, qualifies: true,
+			values: map[string]float64{"shares/reserved": 2}, omitted: []string{"shares/in_use"},
+		},
+		{
+			name: "recorded zero in use", usage: [][]driver.Value{{"shares", 0, nil}}, skipped: 1, qualifies: true,
+			omitted: []string{"shares/reserved"},
+		},
+		{
+			name: "recorded zero reserved", usage: [][]driver.Value{{"shares", nil, 0}}, skipped: 1, qualifies: true,
+			omitted: []string{"shares/in_use"},
+		},
+		{
+			name: "both invalid", usage: [][]driver.Value{{"shares", nil, nil}}, skipped: 1,
+		},
+		{
+			name: "trustworthy components on different resources", usage: [][]driver.Value{{"shares", 3, nil}, {"gigabytes", nil, 2}},
+			skipped: 2, qualifies: true, values: map[string]float64{"shares/in_use": 3, "bytes/reserved": 2 * gib},
+			omitted: []string{"shares/reserved", "bytes/in_use"},
+		},
+		{
+			name: "one sibling invalidates both", usage: [][]driver.Value{{"shares", 4, 1}, {"shares", nil, nil}}, skipped: 1,
+		},
+		{
+			name: "separate siblings invalidate both", usage: [][]driver.Value{{"shares", 4, 1}, {"shares", nil, 1}, {"shares", 1, nil}},
+			skipped: 2,
+		},
+		{
+			name:    "separate siblings with trustworthy accounting on another resource",
+			usage:   [][]driver.Value{{"shares", 4, 1}, {"shares", nil, 1}, {"shares", 1, nil}, {"snapshots", nil, 2}},
+			skipped: 3, qualifies: true, values: map[string]float64{"snapshots/reserved": 2},
+			omitted: []string{"shares/in_use", "shares/reserved", "snapshots/in_use"},
+		},
+		{
+			name: "partial accounting and explicit limit", usage: [][]driver.Value{{"shares", 3, nil}}, limits: [][]driver.Value{{"gigabytes", 10}},
+			skipped: 1, qualifies: true, values: map[string]float64{"shares/in_use": 3, "bytes/limit": 10 * gib},
+			omitted: []string{"shares/reserved"},
+		},
+		{
+			name: "valid accounting and sticky invalid duplicate limit", usage: [][]driver.Value{{"shares", 1, 1}},
+			limits: [][]driver.Value{{"shares", 5}, {"shares", nil}}, skipped: 1, qualifies: true,
+			values: map[string]float64{"shares/in_use": 1, "shares/reserved": 1}, omitted: []string{"shares/limit"},
+		},
+		{
+			name: "sticky invalid duplicate limit alone", limits: [][]driver.Value{{"shares", 5}, {"shares", -5}}, skipped: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			reg := prometheus.NewPedanticRegistry()
+			reg.MustRegister(NewQuotasCollector(db, logger, project.NewResolver(logger, nil, 0), nil))
+			want := map[string]float64{}
+			if tc.qualifies {
+				for resource, limit := range map[string]float64{
+					"shares": 50, "bytes": 1000 * gib, "snapshots": 50,
+					"snapshot_bytes": 1000 * gib, "share_replicas": 100, "replica_bytes": 1000 * gib,
+				} {
+					want[resource+"/limit"] = limit
+					want[resource+"/in_use"] = 0
+					want[resource+"/reserved"] = 0
+				}
+				for sample, value := range tc.values {
+					want[sample] = value
+				}
+				for _, sample := range tc.omitted {
+					delete(want, sample)
+				}
+			}
+			for _, reverse := range []bool{false, true} {
+				limits, usage := slices.Clone(tc.limits), slices.Clone(tc.usage)
+				if reverse {
+					slices.Reverse(limits)
+					slices.Reverse(usage)
+				}
+				rows := emptyQuotaRows()
+				for _, row := range limits {
+					rows[4].AddRow("p", "t", "Gold", row[0], row[1])
+				}
+				for _, row := range usage {
+					rows[5].AddRow("p", "t", "Gold", nil, row[0], row[1], row[2])
+				}
+				expectQuotaRows(mock, rows)
+				families, err := reg.Gather()
+				require.NoError(t, err)
+				require.NoError(t, mock.ExpectationsWereMet())
+				samples := quotaSamples(t, families)
+				requireQuotaSamples(t, samples, map[string]float64{
+					"quota_up///": 1, "quota_skipped_records///": float64(tc.skipped),
+					"quota_shares/p//limit": 50, "quota_shares/p//in_use": 0, "quota_shares/p//reserved": 0,
+				})
+				const prefix = "share_type_quota_"
+				typed := map[string]float64{}
+				for key, value := range samples {
+					if family, ok := strings.CutPrefix(key, prefix); ok {
+						resource, scope, _ := strings.Cut(family, "/")
+						kind, ok := strings.CutPrefix(scope, "p/t/")
+						require.True(t, ok, key)
+						typed[resource+"/"+kind] = value
+					} else if !strings.HasSuffix(key, "///") {
+						require.Contains(t, key, "/p//")
+					}
+				}
+				for _, family := range families {
+					for _, metric := range family.Metric {
+						for _, label := range metric.Label {
+							switch label.GetName() {
+							case "domain_id":
+								require.Empty(t, label.GetValue())
+							case "share_type_name":
+								require.Equal(t, "Gold", label.GetValue())
+							}
+						}
+					}
+				}
+				require.Equal(t, want, typed, "reversed rows: %t", reverse)
+				require.Len(t, samples, 34+2+len(want))
+				t.Logf("reversed=%t project samples=34 typed samples=%d skipped=%d", reverse, len(typed), tc.skipped)
+			}
+		})
+	}
 }
 
 func TestQuotasCollectorFailures(t *testing.T) {

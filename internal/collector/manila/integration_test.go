@@ -214,11 +214,12 @@ func TestIntegration_QuotasCollector(t *testing.T) {
         ('p1', 'broken', 't2', 'shares', 0, NULL, 0),
         ('p1', 'broken', NULL, 'backups', NULL, NULL, 0),
         ('usage-only', 'broken', 't2', 'shares', NULL, NULL, 0),
+        ('usage-only', 'broken', 'retired', 'snapshots', NULL, 0, 0),
         ('p1', 'broken', '', 'shares', 1, 1, 0)`,
 	)
 	body = scrape()
 	for _, line := range []string{
-		`openstack_sharev2_quota_up 1`, `openstack_sharev2_quota_skipped_records 7`, `openstack_sharev2_up 1`,
+		`openstack_sharev2_quota_up 1`, `openstack_sharev2_quota_skipped_records 8`, `openstack_sharev2_up 1`,
 		`openstack_sharev2_quota_shares{domain_id="",tenant="p1",tenant_id="p1",type="reserved"} 2`,
 		`openstack_sharev2_quota_shares{domain_id="",tenant="p1",tenant_id="p1",type="limit"} 20`,
 		`openstack_sharev2_quota_shares{domain_id="",tenant="usage-only",tenant_id="usage-only",type="in_use"} 4`,
@@ -227,6 +228,7 @@ func TestIntegration_QuotasCollector(t *testing.T) {
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t1",share_type_name="gold",tenant="p1",tenant_id="p1",type="in_use"} 5`,
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t1",share_type_name="gold",tenant="p1",tenant_id="p1",type="reserved"} 3`,
 		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="t2",share_type_name="silver",tenant="p1",tenant_id="p1",type="in_use"} 5`,
+		`openstack_sharev2_share_type_quota_snapshots{domain_id="",share_type="retired",share_type_name="",tenant="usage-only",tenant_id="usage-only",type="reserved"} 0`,
 	} {
 		require.Contains(t, body, line+"\n")
 	}
@@ -239,6 +241,8 @@ func TestIntegration_QuotasCollector(t *testing.T) {
 		`share_type=""`,
 		`share_type="t1",share_type_name="gold",tenant="usage-only",tenant_id="usage-only"`,
 		`share_type="t2",share_type_name="silver",tenant="usage-only",tenant_id="usage-only"`,
+		`openstack_sharev2_share_type_quota_snapshots{domain_id="",share_type="retired",share_type_name="",tenant="usage-only",tenant_id="usage-only",type="in_use"}`,
+		`openstack_sharev2_share_type_quota_shares{domain_id="",share_type="retired",share_type_name="",tenant="usage-only",tenant_id="usage-only",type="limit"}`,
 	} {
 		require.NotContains(t, body, sample)
 	}
