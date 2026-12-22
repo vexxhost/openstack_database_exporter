@@ -240,8 +240,8 @@ github.com/tklauser/numcpus v0.6.1 h1:ng9scYS7az0Bk4OZLvrNXNSAO2Pxr1XXRAPyjhIx+F
 github.com/tklauser/numcpus v0.6.1/go.mod h1:1XfjsgE2zo8GVw7POkMbHENHzVg3GzmoZ9fESEdAacY=
 github.com/tklauser/numcpus v0.12.0 h1:NR85qdvHA9pFse3x3weVZ0r0ST8R6l5RHbZrlRaqob4=
 github.com/tklauser/numcpus v0.12.0/go.mod h1:ABHeXzJnr/qqwguhClkZKT1/8VABcYrsyUiUGobwWJg=
-github.com/vexxhost/openstackdb v0.3.0 h1:sYh3qJgPa8wOObuCHnH6/CVQ7qbMUUVzbrz9z9rQs1E=
-github.com/vexxhost/openstackdb v0.3.0/go.mod h1:TLd6ymsdfJHj9svEYbbDGS1Oj7q7ChjKrGAkxsMX7Nk=
+github.com/vexxhost/openstackdb v0.4.0 h1:bT/6VsYvnsF7E4SY4JZmzCcSTubIIGJiQwalvj0xvhk=
+github.com/vexxhost/openstackdb v0.4.0/go.mod h1:TLd6ymsdfJHj9svEYbbDGS1Oj7q7ChjKrGAkxsMX7Nk=
 github.com/xhit/go-str2duration/v2 v2.1.0 h1:lxklc02Drh6ynqX+DdPyp5pCKLUQpRT8bp8Ydu2Bstc=
 github.com/xhit/go-str2duration/v2 v2.1.0/go.mod h1:ohY8p+0f07DiV6Em5LKB0s2YpLtXVyJfNt1+BlmyAsU=
 github.com/yusufpapurcu/wmi v1.2.4 h1:zFUKzehAFReQwLys1b/iSMl+JQGSCSjtVqQn9bBrPo0=
