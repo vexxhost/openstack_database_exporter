@@ -22,6 +22,12 @@ var (
 	).Default("/metrics").String()
 	toolkitFlags = webflag.AddFlags(kingpin.CommandLine, ":9180")
 
+	configFile    = kingpin.Flag("config.file", "Path to the exporter YAML configuration file.").String()
+	metricsPrefix = kingpin.Flag(
+		"metrics-prefix",
+		"Namespace for exported metrics (default "+collector.Namespace+").",
+	).Envar("METRICS_PREFIX").String()
+
 	// Database connection flags
 	cinderDatabaseURL = kingpin.Flag(
 		"cinder.database-url",
@@ -94,11 +100,17 @@ func main() {
 	kingpin.Parse()
 
 	logger := promslog.New(promslogConfig)
+	prefix, err := loadMetricsPrefix(*configFile, *metricsPrefix)
+	if err != nil {
+		logger.Error("Invalid exporter configuration", "err", err)
+		os.Exit(1)
+	}
 
 	logger.Info("Starting openstack_database_exporter", "version", version.Info())
 	logger.Info("Build context", "build_context", version.BuildContext())
 
 	reg := collector.NewRegistry(collector.Config{
+		MetricsPrefix:        prefix,
 		CinderDatabaseURL:    *cinderDatabaseURL,
 		DesignateDatabaseURL: *designateDatabaseURL,
 		GlanceDatabaseURL:    *glanceDatabaseURL,
