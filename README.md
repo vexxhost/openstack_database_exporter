@@ -14,6 +14,24 @@ without going through many different API calls.  The goal of this exporter
 is to be operator-facing and providing high performance for large scale
 clouds.
 
+## Metric prefix
+
+The default prefix is `openstack`. To change `openstack_glance_up` to
+`cloud_db_glance_up`, for example, set `METRICS_PREFIX=cloud_db` or pass
+`--metrics-prefix=cloud_db`. The exporter adds the separating underscore.
+
+Alternatively, start the exporter with `--config.file=exporter.yaml`:
+
+```yaml
+metrics_prefix: cloud_db
+```
+
+The command-line flag takes precedence over the environment variable, then the
+YAML file, then the default. The exporter YAML file currently accepts only
+`metrics_prefix`; `--web.config.file` remains separate for HTTP security settings.
+Restart the exporter after changing the prefix and update any dashboards and
+alert rules that reference the old names.
+
 ## Database queries
 
 Service database APIs, SQL definitions, and integration schema fixtures are

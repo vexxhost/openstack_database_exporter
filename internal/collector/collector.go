@@ -2,9 +2,11 @@ package collector
 
 import (
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/vexxhost/openstack_database_exporter/internal/collector/cinder"
 	"github.com/vexxhost/openstack_database_exporter/internal/collector/designate"
@@ -28,6 +30,7 @@ const (
 )
 
 type Config struct {
+	MetricsPrefix        string
 	CinderDatabaseURL    string
 	DesignateDatabaseURL string
 	GlanceDatabaseURL    string
@@ -46,7 +49,26 @@ type Config struct {
 	DesignateDisableRecordsetsStatus bool
 }
 
-func NewRegistry(cfg Config, logger *slog.Logger) *prometheus.Registry {
+type Registry struct {
+	*prometheus.Registry
+	metricsPrefix string
+}
+
+// Gather replaces the namespace once per metric family. Collectors share static
+// descriptors, but each scrape gets its own metric families from the registry.
+func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
+	families, err := r.Registry.Gather()
+	if r.metricsPrefix != "" && r.metricsPrefix != Namespace {
+		for _, family := range families {
+			if suffix, ok := strings.CutPrefix(family.GetName(), Namespace+"_"); ok {
+				family.Name = new(r.metricsPrefix + "_" + suffix)
+			}
+		}
+	}
+	return families, err
+}
+
+func NewRegistry(cfg Config, logger *slog.Logger) *Registry {
 	reg := prometheus.NewRegistry()
 
 	// Create a single shared project resolver for all collectors that need
@@ -76,5 +98,5 @@ func NewRegistry(cfg Config, logger *slog.Logger) *prometheus.Registry {
 	octavia.RegisterCollectors(reg, cfg.OctaviaDatabaseURL, logger)
 	placement.RegisterCollectors(reg, cfg.PlacementDatabaseURL, logger)
 
-	return reg
+	return &Registry{Registry: reg, metricsPrefix: cfg.MetricsPrefix}
 }
